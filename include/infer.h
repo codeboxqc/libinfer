@@ -81,13 +81,16 @@ extern "C" {
 #define INFER_STR(x)        INFER_STR_HELPER(x)
 
 #define INFER_VERSION_MAJOR 2
-#define INFER_VERSION_MINOR 4
+#define INFER_VERSION_MINOR 5
 #define INFER_VERSION_PATCH 0
 #define INFER_VERSION_NUM   ((INFER_VERSION_MAJOR << 16) | (INFER_VERSION_MINOR << 8) | (INFER_VERSION_PATCH))
 #define INFER_VERSION_STR   INFER_STR(INFER_VERSION_MAJOR) "." INFER_STR(INFER_VERSION_MINOR) "." INFER_STR(INFER_VERSION_PATCH)
 
 /** Opaque inference context handle. */
 typedef struct infer_ctx infer_ctx;
+
+/** Opaque shared model handle (weights loaded once, shared across multiple `infer_ctx` instances). */
+typedef struct infer_model infer_model;
 
 /**
  * @brief Legacy NUL-terminated streaming token callback.
@@ -186,6 +189,11 @@ typedef struct infer_sampler_params {
     float    repeat_penalty; /**< `1.0f` or `<= 0.0f` disables repetition penalty (default: `1.0f`) */
     int32_t  repeat_last_n;  /**< `<= 0` defaults to 64; clamped to active `n_ctx` */
     uint32_t seed;           /**< `0` selects a default/random seed */
+    /* ---- v2.5.0 ABI-compatible extensions (versioned by struct_size) ---- */
+    float    dry_multiplier;     /**< DRY repetition penalty multiplier (`0.0f` = disabled; typical: `0.8f`) */
+    float    dry_base;           /**< DRY exponential base (`0.0f` defaults to `1.75f`) */
+    int32_t  dry_allowed_length; /**< Max allowed repeat length before DRY triggers (`<= 0` defaults to `2`) */
+    int32_t  dry_penalty_last_n; /**< Tokens to scan for DRY (`<= 0` defaults to active `n_ctx`) */
 } infer_sampler_params;
 
 /** Extended model and context loading parameters. Initialize via `infer_model_default_params()`. */
@@ -216,6 +224,8 @@ typedef struct infer_model_params {
     bool        moe_cpu_experts;           /**< If `true`, keep MoE routed expert FFN tensors on CPU RAM to fit huge MoE models */
     bool        enable_perf;               /**< If `true`, enable llama.cpp internal timing counters (`no_perf = false`) */
     bool        allow_gpu_layer_reduction; /**< If `true`, step down GPU layers gracefully on VRAM OOM (default: `true`) */
+    /* ---- v2.5.0 ABI-compatible extensions (versioned by struct_size) ---- */
+    bool        prompt_lookup;             /**< Enable draft-free N-gram prompt-lookup speculative decoding (auto ON in `MAX_SPEED`) */
 } infer_model_params;
 
 /** Single chat message entry. */
@@ -503,6 +513,64 @@ INFER_API bool infer_unload_draft_model(infer_ctx* ctx);
 INFER_NODISCARD INFER_API bool infer_set_speculative_params(infer_ctx* ctx, int32_t n_draft_max, float p_min);
 
 /**
+ * @brief Configures draft-free N-gram prompt-lookup speculative decoding on @p ctx.
+ *        Uses zero extra VRAM/RAM and no second draft model; matches n-grams in the active
+ *        context/prompt to speculate up to @p n_draft_max tokens per step.
+ * @param ctx         Context handle.
+ * @param enabled     `true` to enable, `false` to disable.
+ * @param ngram_min   Minimum n-gram match length (`<= 0` defaults to `2`, clamped `1..8`).
+ * @param ngram_max   Maximum n-gram match length (`<= 0` defaults to `4`, clamped `ngram_min..16`).
+ * @param n_draft_max Max draft tokens per verification step (`<= 0` defaults to `5`, clamped `1..15`).
+ * @return `true` on success.
+ */
+INFER_NODISCARD INFER_API bool infer_set_prompt_lookup(infer_ctx* ctx, bool enabled, int32_t ngram_min, int32_t ngram_max, int32_t n_draft_max);
+
+/**
+ * @brief Loads a GGUF model once into a shareable `infer_model` handle (weights in RAM/VRAM
+ *        are shared across all contexts created via `infer_ctx_create_from_model()`).
+ * @param path         UTF-8 path to `.gguf` file.
+ * @param params       Optional loading parameters (`NULL` uses auto-recommended balanced parameters).
+ * @param err_buf      Optional buffer to receive a NUL-terminated error message on failure.
+ * @param err_buf_size Capacity of @p err_buf in bytes.
+ * @return Newly loaded shared model handle, or `NULL` on failure.
+ */
+INFER_NODISCARD INFER_API infer_model* infer_model_load(const char* path, const infer_model_params* params, char* err_buf, size_t err_buf_size);
+
+/**
+ * @brief Releases caller ownership of a shared `infer_model` handle.
+ *        Internal reference counting ensures any still-active `infer_ctx` created from this
+ *        model remains valid until `infer_free(ctx)` is called.
+ */
+INFER_API void infer_model_free(infer_model* model);
+
+/**
+ * @brief Creates a new independent `infer_ctx` sharing weights from @p model.
+ *        Each context has its own KV cache, sampler, LoRA bindings, and thread-safe execution state.
+ * @param model        Shared model handle from `infer_model_load()`.
+ * @param ctx_params   Optional context/batch/thread overrides (`NULL` inherits @p model's parameters).
+ * @param err_buf      Optional buffer to receive a NUL-terminated error message on failure.
+ * @param err_buf_size Capacity of @p err_buf in bytes.
+ * @return Newly allocated context handle, or `NULL` on failure.
+ */
+INFER_NODISCARD INFER_API infer_ctx* infer_ctx_create_from_model(infer_model* model, const infer_model_params* ctx_params, char* err_buf, size_t err_buf_size);
+
+/**
+ * @brief Hot-loads (or updates the scale of) a LoRA adapter GGUF on @p ctx without reloading the base model.
+ *        Clears the active KV cache on @p ctx so subsequent turns reflect the updated adapter weights.
+ * @param ctx   Context handle with an active model.
+ * @param path  UTF-8 path to the LoRA `.gguf` file.
+ * @param scale Adapter scaling factor (typically `1.0f`).
+ * @return `true` on success, `false` on error or if @p ctx is busy.
+ */
+INFER_NODISCARD INFER_API bool infer_load_lora(infer_ctx* ctx, const char* path, float scale);
+
+/**
+ * @brief Detaches and frees all active LoRA adapters on @p ctx and clears the KV cache.
+ * @return `true` on success, `false` if @p ctx is null or busy.
+ */
+INFER_NODISCARD INFER_API bool infer_clear_loras(infer_ctx* ctx);
+
+/**
  * @brief Initializes the backend and allocates a new `infer_ctx`.
  * @return Newly allocated context handle, or `NULL` on failure.
  */
@@ -662,6 +730,34 @@ INFER_NODISCARD INFER_API bool infer_get_embeddings(infer_ctx* ctx, const char* 
  * @brief Computes embeddings for @p text into @p out_vec, with optional L2 normalization.
  */
 INFER_NODISCARD INFER_API bool infer_get_embeddings_ex(infer_ctx* ctx, const char* text, float* out_vec, size_t vec_len, bool normalize);
+
+/**
+ * @brief Computes embeddings for @p num_texts inputs in batched `llama_decode` passes.
+ * @param ctx           Context handle with an active model.
+ * @param texts         Array of @p num_texts NUL-terminated UTF-8 strings.
+ * @param num_texts     Number of input texts (`0` is a valid no-op returning `true`).
+ * @param out_vecs      Output buffer of at least `num_texts * stride` floats.
+ * @param stride_floats Row stride in floats (`0` defaults to `infer_get_embedding_dim(ctx)`).
+ * @param normalize     If `true`, L2-normalizes each output vector.
+ * @return `true` on success.
+ */
+INFER_NODISCARD INFER_API bool infer_get_embeddings_batch(infer_ctx* ctx, const char* const* texts, size_t num_texts, float* out_vecs, size_t stride_floats, bool normalize);
+
+/**
+ * @brief Returns the active context's pooling type (`0`=NONE, `1`=MEAN, `2`=CLS, `3`=LAST, `4`=RANK), or `-1` if no context.
+ */
+INFER_API int32_t infer_get_pooling_type(infer_ctx* ctx);
+
+/**
+ * @brief Scores @p num_docs documents against @p query using a reranker model (`LLAMA_POOLING_TYPE_RANK`).
+ * @param ctx        Context handle loaded with a reranker model.
+ * @param query      UTF-8 query string.
+ * @param documents  Array of @p num_docs UTF-8 document strings.
+ * @param num_docs   Number of documents (`0` is a valid no-op returning `true`).
+ * @param out_scores Output array of @p num_docs relevance scores.
+ * @return `true` on success, `false` if model is not a reranker or on error.
+ */
+INFER_NODISCARD INFER_API bool infer_rerank(infer_ctx* ctx, const char* query, const char* const* documents, size_t num_docs, float* out_scores);
 
 /** Signals an asynchronous abort to any in-flight generation or embedding call on @p ctx. */
 INFER_API void infer_abort(infer_ctx* ctx);

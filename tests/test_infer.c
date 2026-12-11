@@ -382,6 +382,98 @@ int main(int argc, char** argv) {
         TEST_CHECK(infer_unload_draft_model(ctx), "infer_unload_draft_model succeeds");
     }
 
+    /* 13. v2.5.0 features: Prompt-Lookup, DRY Sampler, Batch Embeddings/Rerank, LoRA, Shared Model */
+    printf("\n[13] v2.5.0 Features (Prompt-Lookup, DRY, Batch Embeddings, LoRA, Shared Model)\n");
+    {
+        /* 13a. Draft-free prompt-lookup speculative parity */
+        infer_sampler_params gsp = infer_sampler_default_params();
+        gsp.temperature = 0.0f;
+        TEST_CHECK(infer_set_sampler(ctx, &gsp), "Set greedy sampler for prompt-lookup parity");
+        TEST_CHECK(infer_memory_clear(ctx), "Clear memory before prompt-lookup baseline");
+        text_buf pl_base = {0}, pl_out = {0};
+        const char* rep_prompt = "Repeat exactly: alpha beta gamma delta. Repeat exactly: alpha beta";
+        TEST_CHECK(infer_generate_completion_v2(ctx, rep_prompt, 12, collect_v2, &pl_base),
+                   "Prompt-lookup baseline completion succeeds");
+        TEST_CHECK(infer_set_prompt_lookup(ctx, true, 2, 4, 5), "infer_set_prompt_lookup(true) succeeds");
+        TEST_CHECK(infer_memory_clear(ctx), "Clear memory before prompt-lookup run");
+        TEST_CHECK(infer_generate_completion_v2(ctx, rep_prompt, 12, collect_v2, &pl_out),
+                   "Prompt-lookup speculative completion succeeds");
+        TEST_CHECK(strcmp(pl_base.data, pl_out.data) == 0,
+                   "Prompt-lookup speculative decoding matches baseline output identically");
+        TEST_CHECK(infer_set_prompt_lookup(ctx, false, 2, 4, 5), "infer_set_prompt_lookup(false) succeeds");
+
+        /* 13b. DRY sampler configuration & generation */
+        infer_sampler_params dry_sp = infer_sampler_default_params();
+        dry_sp.temperature        = 0.0f;
+        dry_sp.dry_multiplier     = 0.8f;
+        dry_sp.dry_base           = 1.75f;
+        dry_sp.dry_allowed_length = 2;
+        dry_sp.dry_penalty_last_n = 128;
+        TEST_CHECK(infer_set_sampler(ctx, &dry_sp), "infer_set_sampler with DRY parameters succeeds");
+        text_buf dry_out = {0};
+        TEST_CHECK(infer_generate_completion_v2(ctx, "Count 1 2 3:", 8, collect_v2, &dry_out),
+                   "Generation with DRY sampler active succeeds");
+
+        /* 13c. Batch embeddings & pooling/rerank validation */
+        int32_t dim = infer_get_embedding_dim(ctx);
+        const char* batch_texts[3] = { "Hello world", "LibInfer C++ inference", "Orange Pi 5 Max" };
+        float* batch_vecs = (float*)calloc(3u * (size_t)dim, sizeof(float));
+        TEST_CHECK(batch_vecs != NULL &&
+                   infer_get_embeddings_batch(ctx, batch_texts, 3, batch_vecs, (size_t)dim, true),
+                   "infer_get_embeddings_batch(3 texts, normalize=true) succeeds");
+        if (batch_vecs) {
+            int norms_ok = 1;
+            for (int r = 0; r < 3; ++r) {
+                double nsq = 0.0;
+                for (int32_t c = 0; c < dim; ++c) {
+                    float v = batch_vecs[(size_t)r * (size_t)dim + (size_t)c];
+                    nsq += (double)v * (double)v;
+                }
+                if (fabs(sqrt(nsq) - 1.0) >= 1e-3) norms_ok = 0;
+            }
+            TEST_CHECK(norms_ok, "All 3 batch embeddings have unit L2 norm");
+            free(batch_vecs);
+        }
+        TEST_CHECK(infer_get_pooling_type(ctx) >= 0, "infer_get_pooling_type returns valid enum");
+        float dummy_scores[2] = {0.0f, 0.0f};
+        const char* dummy_docs[2] = { "doc1", "doc2" };
+        TEST_CHECK(!infer_rerank(ctx, "query", dummy_docs, 2, dummy_scores),
+                   "infer_rerank cleanly rejects non-RANK generative model");
+
+        /* 13d. LoRA error handling & clear */
+        TEST_CHECK(!infer_load_lora(ctx, "nonexistent_lora_adapter.gguf", 1.0f),
+                   "infer_load_lora cleanly rejects missing file");
+        TEST_CHECK(infer_clear_loras(ctx), "infer_clear_loras succeeds");
+
+        /* 13e. Shared infer_model + multiple independent contexts */
+        infer_model_params smp = infer_model_default_params();
+        smp.n_gpu_layers  = 0;
+        smp.requested_ctx = 512;
+        smp.n_threads     = 2;
+        char serr[256] = {0};
+        infer_model* shared_m = infer_model_load(model_path, &smp, serr, sizeof(serr));
+        TEST_CHECK(shared_m != NULL, "infer_model_load succeeds");
+        infer_ctx* sctx1 = infer_ctx_create_from_model(shared_m, &smp, serr, sizeof(serr));
+        infer_ctx* sctx2 = infer_ctx_create_from_model(shared_m, &smp, serr, sizeof(serr));
+        TEST_CHECK(sctx1 != NULL && sctx2 != NULL, "Two infer_ctx instances created from one infer_model");
+        /* Release shared_m early to verify refcounted lifetime safety while sctx1/sctx2 run */
+        infer_model_free(shared_m);
+        if (sctx1 && sctx2) {
+            infer_sampler_params sg = infer_sampler_default_params();
+            sg.temperature = 0.0f;
+            TEST_CHECK(infer_set_sampler(sctx1, &sg) && infer_set_sampler(sctx2, &sg),
+                       "Both shared contexts configure samplers independently");
+            text_buf out1 = {0}, out2 = {0};
+            TEST_CHECK(infer_generate_completion_v2(sctx1, "2 + 2 =", 5, collect_v2, &out1) &&
+                       infer_generate_completion_v2(sctx2, "3 + 3 =", 5, collect_v2, &out2),
+                       "Both shared contexts generate independently after infer_model_free");
+            TEST_CHECK(strstr(out1.data, "4") != NULL && strstr(out2.data, "6") != NULL,
+                       "Both shared contexts produce expected outputs");
+        }
+        if (sctx1) infer_free(sctx1);
+        if (sctx2) infer_free(sctx2);
+    }
+
     infer_free(ctx);
     printf("\n=== SUMMARY: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

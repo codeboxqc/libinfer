@@ -28,7 +28,11 @@ It exposes a simple C ABI interface (`infer.h`), making it easy to embed real-ti
 * **Hybrid Core Auto-Detection & Big-Core Threadpool Pinning**: Dynamically detects ANY number of performance/big cores (4, 6, 7, 8, etc.) vs efficiency/LITTLE cores on ARM64 big.LITTLE SoCs (Orange Pi 5/5 Max/6, tri-cluster SoCs), Intel 12th–15th Gen P+E, and Apple Silicon, and automatically pins decode CPU threads strictly onto the big cores via `ggml_threadpool` (leaving homogeneous boards untouched; override with `INFER_CPU_PIN=0` or `INFER_CPU_PIN=1`).
 * **Hardware-Aware Auto-Tuning & Profiles**: Detects CPU, SIMD ISA, RAM, GPU, and VRAM (`infer_get_hardware_info()`), inspects GGUF headers with zero weight allocation (`infer_inspect_gguf()`), and recommends optimal settings for `INFER_PROFILE_MAX_SPEED`, `INFER_PROFILE_BALANCED`, and `INFER_PROFILE_MAX_MODEL_SIZE`.
 * **Larger Model Support**: Exact per-layer backward GPU packing, `n_outputs_max=1` compute VRAM savings, Flash Attention (`AUTO` by default), quantized KV caches (`Q8_0`/`Q4_0`), OOM layer step-down retry, MoE CPU-expert + N-gram/PLE table offloading (`moe_cpu_experts`), and automatic spare-VRAM MoE GPU LRU caching (`moe_cache_size`).
-* **Speculative Decoding**: Optional draft-model acceleration (`infer_load_draft_model()`, `infer_set_speculative_params()`, `infer_unload_draft_model()`) for faster hybrid CPU/GPU generation with identical target-model output.
+* **Shared `infer_model` + Multi-Context (v2.5.0)**: Load GGUF weights once via `infer_model_load()` and create multiple independent `infer_ctx` instances (`infer_ctx_create_from_model()`) with separate KV caches, samplers, and LoRA adapters without duplicating VRAM/RAM weights.
+* **Speculative Decoding — Draft Model & Draft-Free Prompt-Lookup (v2.5.0)**: Supports both smaller draft `.gguf` models (`infer_load_draft_model()`) and zero-VRAM draft-free N-gram prompt-lookup (`infer_set_prompt_lookup()`, auto-enabled in `INFER_PROFILE_MAX_SPEED`).
+* **DRY Sampler & Runtime LoRA Hot-Swapping (v2.5.0)**: Native DRY repetition control (`dry_multiplier`, `dry_base`, `dry_allowed_length` in `infer_sampler_params`) and instant LoRA adapter switching (`infer_load_lora()`, `infer_clear_loras()`) without reloading the base model.
+* **Batch Embeddings & Cross-Encoder Reranking (v2.5.0)**: Multi-sequence batched embeddings (`infer_get_embeddings_batch()`) and native `LLAMA_POOLING_TYPE_RANK` reranking (`infer_rerank()`, `infer_get_pooling_type()`).
+* **Automatic Split-GGUF Resolution (v2.5.0)**: Passing any split shard (e.g., `*-00002-of-00002.gguf`) automatically resolves to the first shard (`*-00001-of-00002.gguf`) when present in the same directory.
 * **Fast Inference Pipeline**: Up to `n_batch=2048`, reusable persistent `llama_batch`, zero-copy streaming fast path, persistent async worker thread, prefix-reusing chat & completions, and compact seq-0 CRC32 state persistence.
 * **Thread-Safe & Strict GPU Control**: Safely call abort, wait, and state checks from any thread; explicit GPU requests never silently fall back to CPU.
 * **Built-In Benchmarks & Tests**: Includes `infer_bench` (load time, TTFT, PP TPS, TG TPS, RAM, VRAM, KV cache) and `infer_tests` regression suite.
@@ -50,13 +54,38 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF
 cmake --build build --config Release
 ```
 
-### Benchmarking & Regression Verification
+### CLI Commands, Benchmarking & Regression Testing
 
+#### 1. `infer_cli` — Interactive / Single-Prompt CLI
 ```bash
-# Run full multi-profile benchmark sweep (GPU, hybrid, CPU, KV quant, batch sizes)
+# Basic generation (auto-sized context, full/auto GPU offload)
+./build/infer_cli -m path/to/model.gguf -p "Explain speculative decoding in 3 sentences."
+
+# Custom system prompt, context size, max tokens, CPU-only (-ngl 0), and temperature
+./build/infer_cli -m path/to/model.gguf -s "You are a C++ expert." -p "Review this mutex." -c 4096 -n 512 -ngl 0 --temp 0.2
+```
+
+#### 2. `infer_bench` — Performance & Memory Benchmark Suite
+```bash
+# Run with an automatic hardware optimization profile (speed | balanced | maxsize)
+./build/infer_bench -m path/to/model.gguf --profile speed
+./build/infer_bench -m path/to/model.gguf --profile balanced
+./build/infer_bench -m path/to/model.gguf --profile maxsize
+
+# Run full multi-config sweep (GPU, hybrid, CPU, KV quant, batch sizes)
 ./build/infer_bench -m path/to/model.gguf --sweep
 
-# Run automated regression & quality test suite
+# Custom benchmark parameters (Q8_0 KV, Flash Attention ON, 1250-token long prompt, 5 measured runs)
+./build/infer_bench -m path/to/model.gguf -c 4096 -b 2048 -ub 512 --kv q8 --fa on --long -n 128 --runs 5
+```
+
+> **Split GGUF models:** Keep all shards (`*-00001-of-0000N.gguf` .. `*-0000N-of-0000N.gguf`) in the same folder. Passing `00001` (or even `00002` in v2.5.0+) automatically loads the full split model.
+
+#### 3. `infer_tests` — Automated Regression & Quality Suite
+```bash
+# Runs 88+ checks (hardware detection, GGUF planning, strict GPU, v2.3/v2.4/v2.5 ABI,
+# streaming v1/v2, multi-turn KV reuse, state save/load, async/abort, grammar,
+# speculative decoding, prompt-lookup, DRY sampler, batch embeddings, LoRA, shared infer_model)
 ./build/infer_tests path/to/model.gguf
 ```
 
@@ -126,14 +155,24 @@ Here is a detailed breakdown of all functions available in `infer.h`.
 * `infer_set_threads(infer_ctx* ctx, int32_t n_threads, int32_t n_threads_batch)`: Dynamically updates decode/prefill threads without reloading.
 * `infer_generate_completion_ex_v2(..., bool reuse_kv_prefix, ...)`: Raw completion with optional KV prefix reuse across repeated prompts.
 
-### Model Management
+### Model Management & Shared Multi-Context (v2.5.0)
 * `infer_load_model(infer_ctx* ctx, const char* path, uint32_t requested_ctx)`: Loads a `.gguf` model using default auto-scaling parameters.
-* `infer_load_model_ex(infer_ctx* ctx, const char* path, const infer_model_params* params)`: Loads a model with explicit GPU offload, mmap, mlock, KV quantization, and Flash Attention settings.
+* `infer_load_model_ex(infer_ctx* ctx, const char* path, const infer_model_params* params)`: Loads a model with explicit GPU offload, mmap, mlock, KV quantization, Flash Attention, and `prompt_lookup` settings.
 * `infer_unload_model(infer_ctx* ctx)`: Unloads the active model and releases VRAM/RAM without destroying the context.
 * `infer_get_model_info(infer_ctx* ctx, infer_model_info* out_info)`: Retrieves model metadata (layers, dimensions, active context).
+* `infer_model_load(const char* path, const infer_model_params* params, char* err_buf, size_t err_buf_size)`: Loads model weights once into a shareable, refcounted `infer_model*` handle (`NULL` params auto-recommends `INFER_PROFILE_BALANCED`).
+* `infer_ctx_create_from_model(infer_model* model, const infer_model_params* ctx_params, char* err_buf, size_t err_buf_size)`: Creates an independent `infer_ctx*` (own KV cache, sampler, LoRAs, and threads) sharing weights from `model`.
+* `infer_model_free(infer_model* model)`: Releases caller ownership of `model`; active contexts remain valid until `infer_free(ctx)`.
+
+### Speculative Decoding & LoRA Adapters (v2.5.0)
+* `infer_load_draft_model(infer_ctx* ctx, const char* draft_path, int32_t n_gpu_layers, int32_t n_draft_max)`: Attaches a smaller draft GGUF model for speculative decoding.
+* `infer_set_speculative_params(infer_ctx* ctx, int32_t n_draft_max, float p_min)` / `infer_unload_draft_model(infer_ctx* ctx)`: Tunes or unloads the draft model.
+* `infer_set_prompt_lookup(infer_ctx* ctx, bool enabled, int32_t ngram_min, int32_t ngram_max, int32_t n_draft_max)`: Enables/configures draft-free N-gram prompt-lookup speculative decoding (zero extra VRAM/RAM; auto-enabled in `INFER_PROFILE_MAX_SPEED`).
+* `infer_load_lora(infer_ctx* ctx, const char* path, float scale)`: Hot-loads (or updates the scale of) a LoRA adapter GGUF on `ctx` without reloading the base model.
+* `infer_clear_loras(infer_ctx* ctx)`: Detaches and frees all active LoRA adapters on `ctx`.
 
 ### Configuration
-* `infer_set_sampler(infer_ctx* ctx, const infer_sampler_params* params)`: Updates the sampler chain (temperature, top-p, min-p, etc.).
+* `infer_set_sampler(infer_ctx* ctx, const infer_sampler_params* params)`: Updates the sampler chain (temperature, top-p, top-k, min-p, repeat_penalty, and v2.5.0 DRY parameters: `dry_multiplier`, `dry_base`, `dry_allowed_length`, `dry_penalty_last_n`).
 * `infer_set_chat_template(infer_ctx* ctx, const char* custom_template)`: Overrides the built-in Jinja chat template.
 * `infer_set_stop_sequences(infer_ctx* ctx, const char* const* stop_words, size_t num_words)`: Configures custom stop words.
 * `infer_set_grammar(infer_ctx* ctx, const char* grammar_gbnf)`: Constrains output using a GBNF grammar string.
@@ -151,10 +190,13 @@ Here is a detailed breakdown of all functions available in `infer.h`.
 * `infer_state_load(infer_ctx* ctx, const char* filepath)`: Restores KV cache and chat history from disk.
 * `infer_get_kv_cache_token_count(infer_ctx* ctx)`: Returns the number of active tokens in the KV cache.
 
-### Embeddings
+### Embeddings & Reranking
 * `infer_get_embeddings(infer_ctx* ctx, const char* text, float* out_vec, size_t vec_len)`: Computes raw unnormalized embeddings.
 * `infer_get_embeddings_ex(...)`: Computes embeddings with optional L2 normalization.
+* `infer_get_embeddings_batch(infer_ctx* ctx, const char* const* texts, size_t num_texts, float* out_vecs, size_t stride_floats, bool normalize)`: Computes embeddings for multiple texts in batched `llama_decode` passes.
 * `infer_get_embedding_dim(infer_ctx* ctx)`: Returns the embedding dimension (`n_embd`) of the loaded model.
+* `infer_get_pooling_type(infer_ctx* ctx)`: Returns the active pooling type (`0`=NONE, `1`=MEAN, `2`=CLS, `3`=LAST, `4`=RANK).
+* `infer_rerank(infer_ctx* ctx, const char* query, const char* const* documents, size_t num_docs, float* out_scores)`: Scores documents against `query` using a `LLAMA_POOLING_TYPE_RANK` reranker model.
 
 ### Concurrency & Synchronization
 * `infer_abort(infer_ctx* ctx)`: Asynchronously halts any in-flight generation.
@@ -291,6 +333,44 @@ int main() {
 
     free(embd);
     infer_free(ctx);
+    return 0;
+}
+```
+
+### 4. Shared `infer_model` + Multi-Context + DRY + LoRA + Prompt-Lookup (v2.5.0)
+
+```c
+#include <stdio.h>
+#include "infer.h"
+
+int main() {
+    char err[256] = {0};
+
+    // 1. Load model weights once into a shared handle (auto-balanced profile when params == NULL)
+    infer_model* model = infer_model_load("models/qwen2.5-7b-instruct-q4_k_m.gguf", NULL, err, sizeof(err));
+    if (!model) {
+        printf("Model load failed: %s\n", err);
+        return 1;
+    }
+
+    // 2. Create two independent contexts sharing the same VRAM/RAM weights
+    infer_ctx* ctx_chat   = infer_ctx_create_from_model(model, NULL, err, sizeof(err));
+    infer_ctx* ctx_worker = infer_ctx_create_from_model(model, NULL, err, sizeof(err));
+
+    // Safe to release caller handle early; contexts keep SharedModel alive via refcounting
+    infer_model_free(model);
+
+    // 3. Configure DRY repetition control + draft-free prompt-lookup on ctx_chat
+    infer_sampler_params sp = infer_sampler_default_params();
+    sp.dry_multiplier = 0.8f;
+    infer_set_sampler(ctx_chat, &sp);
+    infer_set_prompt_lookup(ctx_chat, true, 2, 4, 5);
+
+    // 4. Optional: Hot-swap a LoRA adapter on ctx_worker without reloading the base model
+    // infer_load_lora(ctx_worker, "loras/translator-fr.gguf", 1.0f);
+
+    infer_free(ctx_chat);
+    infer_free(ctx_worker);
     return 0;
 }
 ```

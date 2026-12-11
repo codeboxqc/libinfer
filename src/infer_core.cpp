@@ -139,6 +139,8 @@ infer_model_params make_default_model_params() {
     p.moe_cpu_experts           = false;
     p.enable_perf               = false;
     p.allow_gpu_layer_reduction = true;
+    /* v2.5.0 extensions */
+    p.prompt_lookup             = false;
     return p;
 }
 
@@ -1738,11 +1740,50 @@ struct AsyncChatTask {
 
 } // anonymous namespace
 
+struct SharedModel {
+    struct llama_model* model = nullptr;
+    std::string         path;
+    infer_model_params  params{};
+    bool                is_encoder_only = false;
+    uint32_t            n_head_kv       = 0;
+    uint32_t            head_dim_k      = 0;
+    uint32_t            head_dim_v      = 0;
+    int32_t             actual_gpu_layers = 0;
+    std::string         backend_name = "CPU";
+    uint64_t            model_size_bytes = 0;
+    uint64_t            model_fingerprint = 0;
+    SpecialTokenLookup  special_lookup;
+    bool                backend_reffed = false;
+
+    ~SharedModel() {
+        if (model) {
+            llama_model_free(model);
+            model = nullptr;
+        }
+        if (backend_reffed) {
+            unref_llama_backend();
+            backend_reffed = false;
+        }
+    }
+};
+
+struct infer_model {
+    std::shared_ptr<SharedModel> shared;
+};
+
+struct LoadedLora {
+    std::string                path;
+    struct llama_adapter_lora* adapter = nullptr;
+    float                      scale   = 1.0f;
+};
+
 struct infer_ctx {
+    std::shared_ptr<SharedModel> shared_model;
     struct llama_model*   model        = nullptr;
     struct llama_context* lctx         = nullptr;
     struct llama_sampler* sampler      = nullptr;
     struct llama_sampler* penalty_smpl = nullptr;
+    std::vector<LoadedLora> loras;
 
     // Reusable decode batch to eliminate per-turn malloc/free churn
     struct llama_batch    reusable_batch{};
@@ -1765,6 +1806,12 @@ struct infer_ctx {
     float                    spec_p_min              = 0.0f;
     std::vector<llama_token> draft_kv_tokens;
     uint32_t                 n_outputs_max_active    = 1;
+
+    // Draft-free N-gram prompt-lookup speculative decoding
+    bool                     prompt_lookup_enabled   = false;
+    int32_t                  prompt_lookup_ngram_min = 2;
+    int32_t                  prompt_lookup_ngram_max = 4;
+    int32_t                  prompt_lookup_draft_max = 5;
 
     infer_sampler_params     sampler_params{};
     infer_model_params       loaded_model_params{};
@@ -2277,6 +2324,52 @@ uint32_t gguf_read_u32_any(const struct gguf_context* gctx, const char* key, uin
         }
         default: return fallback;
     }
+}
+
+bool resolve_gguf_first_split_path(const char* path, std::string& resolved_out, std::string& err_out) {
+    resolved_out.clear();
+    if (!path || !*path) {
+        err_out = "Null or empty GGUF path.";
+        return false;
+    }
+    resolved_out = path;
+
+    ScopedFile mf(open_file_utf8(path, "rb"));
+    if (!mf) {
+        return true; // Let caller's normal open/error path report missing file
+    }
+    struct gguf_init_params gparams{};
+    gparams.no_alloc = true;
+    gparams.ctx      = nullptr;
+    std::unique_ptr<struct gguf_context, decltype(&gguf_free)> gctx(
+        gguf_init_from_file_ptr(mf.get(), gparams), &gguf_free);
+    if (!gctx) {
+        return true; // Let caller's normal GGUF parser report invalid header
+    }
+
+    const uint32_t split_count = gguf_read_u32_any(gctx.get(), "split.count", 1);
+    const uint32_t split_no    = gguf_read_u32_any(gctx.get(), "split.no", 0);
+    if (split_count > 1 && split_no > 0) {
+        char prefix_buf[4096] = {};
+        char shard0_path[4096] = {};
+        if (llama_split_prefix(prefix_buf, sizeof(prefix_buf), path,
+                               static_cast<int32_t>(split_no), static_cast<int32_t>(split_count)) > 0 &&
+            llama_split_path(shard0_path, sizeof(shard0_path), prefix_buf,
+                             0, static_cast<int32_t>(split_count)) > 0) {
+            ScopedFile s0(open_file_utf8(shard0_path, "rb"));
+            if (s0) {
+                resolved_out = shard0_path;
+                return true;
+            }
+            err_out = "Split GGUF shard " + std::to_string(split_no + 1) + " of " + std::to_string(split_count) +
+                      " cannot be loaded directly; missing first shard: " + std::string(shard0_path);
+            return false;
+        }
+        err_out = "Split GGUF shard " + std::to_string(split_no + 1) + " of " + std::to_string(split_count) +
+                  " cannot be loaded directly; please load the first shard (*-00001-of-*).";
+        return false;
+    }
+    return true;
 }
 
 bool inspect_gguf_metadata(const char* path, GgufModelMeta& out, std::string& err_out) {
@@ -3119,6 +3212,14 @@ UniqueSampler create_sampler(
         err_out = "Invalid repeat_penalty parameter.";
         return UniqueSampler(nullptr, &llama_sampler_free);
     }
+    if (std::isnan(params.dry_multiplier) || std::isinf(params.dry_multiplier) || params.dry_multiplier < 0.0f) {
+        err_out = "Invalid dry_multiplier parameter.";
+        return UniqueSampler(nullptr, &llama_sampler_free);
+    }
+    if (std::isnan(params.dry_base) || std::isinf(params.dry_base) || params.dry_base < 0.0f) {
+        err_out = "Invalid dry_base parameter.";
+        return UniqueSampler(nullptr, &llama_sampler_free);
+    }
 
     struct llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
     UniqueSampler chain(llama_sampler_chain_init(sparams), &llama_sampler_free);
@@ -3148,6 +3249,19 @@ UniqueSampler create_sampler(
         if (psmpl) {
             llama_sampler_chain_add(chain.get(), psmpl);
             if (penalty_smpl_out) *penalty_smpl_out = psmpl;
+        }
+    }
+
+    if (params.dry_multiplier > 0.0f && vocab) {
+        const int32_t max_window = (n_ctx > 0) ? static_cast<int32_t>(std::min<uint32_t>(n_ctx, 65536u)) : 4096;
+        const float d_base = (params.dry_base > 0.0f) ? params.dry_base : 1.75f;
+        const int32_t d_allow = (params.dry_allowed_length > 0) ? params.dry_allowed_length : 2;
+        int32_t d_last_n = (params.dry_penalty_last_n <= 0) ? max_window : std::min(params.dry_penalty_last_n, max_window);
+        static const char* kDryBreakers[4] = { "\n", ":", "\"", "*" };
+        if (!add_sampler_checked(
+                llama_sampler_init_dry(vocab, params.dry_multiplier, d_base, d_allow, d_last_n, kDryBreakers, 4),
+                "dry")) {
+            return UniqueSampler(nullptr, &llama_sampler_free);
         }
     }
 
@@ -3333,9 +3447,86 @@ void free_draft_resources_locked(infer_ctx* ctx) {
     ctx->draft_kv_tokens.clear();
 }
 
+void free_loras_locked(infer_ctx* ctx) {
+    if (!ctx) return;
+    if (ctx->lctx && !ctx->loras.empty()) {
+        (void)llama_set_adapters_lora(ctx->lctx, nullptr, 0, nullptr);
+    }
+    for (auto& lora : ctx->loras) {
+        if (lora.adapter) {
+            llama_adapter_lora_free(lora.adapter);
+            lora.adapter = nullptr;
+        }
+    }
+    ctx->loras.clear();
+}
+
+bool apply_loras_to_lctx_locked(infer_ctx* ctx) {
+    if (!ctx || !ctx->lctx) return false;
+    if (ctx->loras.empty()) {
+        return llama_set_adapters_lora(ctx->lctx, nullptr, 0, nullptr) >= 0;
+    }
+    std::vector<struct llama_adapter_lora*> adapters;
+    std::vector<float> scales;
+    adapters.reserve(ctx->loras.size());
+    scales.reserve(ctx->loras.size());
+    for (const auto& l : ctx->loras) {
+        adapters.push_back(l.adapter);
+        scales.push_back(l.scale);
+    }
+    return llama_set_adapters_lora(ctx->lctx, adapters.data(), adapters.size(), scales.data()) >= 0;
+}
+
+bool ensure_target_ctx_caps_locked(infer_ctx* ctx, uint32_t min_outputs_max, uint32_t min_seq_max) {
+    if (!ctx || !ctx->model || !ctx->lctx) return false;
+    const uint32_t cur_seq_max = llama_n_seq_max(ctx->lctx);
+    if (ctx->n_outputs_max_active >= min_outputs_max && cur_seq_max >= min_seq_max) {
+        return true;
+    }
+    const uint32_t new_out_max = std::max<uint32_t>(ctx->n_outputs_max_active, std::max<uint32_t>(16u, min_outputs_max));
+    const uint32_t new_seq_max = std::max<uint32_t>(cur_seq_max, min_seq_max);
+
+    struct llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx           = ctx->n_ctx;
+    cparams.n_batch         = std::max<uint32_t>(1u, ctx->n_batch_active);
+    cparams.n_ubatch        = std::max<uint32_t>(1u, ctx->n_ubatch_active);
+    cparams.n_seq_max       = new_seq_max;
+    cparams.kv_unified      = true;
+    cparams.type_k          = map_kv_type(ctx->loaded_model_params.kv_type_k);
+    cparams.type_v          = map_kv_type(ctx->loaded_model_params.kv_type_v);
+    cparams.n_threads       = std::max<int32_t>(1, ctx->n_threads_active);
+    cparams.n_threads_batch = std::max<int32_t>(1, ctx->n_threads_batch_active);
+    cparams.offload_kqv     = (ctx->loaded_model_params.offload_kqv != 0);
+    cparams.no_perf         = !ctx->loaded_model_params.enable_perf;
+    apply_flash_attn_mode_param(cparams, ctx->loaded_model_params.flash_attn_mode);
+    apply_n_outputs_max_param(cparams, new_out_max);
+
+    struct llama_context* new_lctx = llama_init_from_model(ctx->model, cparams);
+    if (!new_lctx) {
+        return false;
+    }
+    detach_and_free_threadpools_locked(ctx);
+    llama_free(ctx->lctx);
+    ctx->lctx = new_lctx;
+    llama_set_abort_callback(ctx->lctx, internal_abort_cb, ctx);
+    ctx->n_outputs_max_active = new_out_max;
+    ctx->active_kv_tokens.clear();
+    ctx->n_past.store(0, std::memory_order_relaxed);
+    ctx->n_keep = 0;
+    ctx->kv_shifted = false;
+    (void)apply_loras_to_lctx_locked(ctx);
+
+    const int32_t ml = llama_model_n_layer(ctx->model);
+    const bool is_full_gpu = (ctx->loaded_gpu_layers != 0 && ctx->backend_name != "CPU" &&
+                              ml > 0 && (ctx->loaded_gpu_layers > ml || ctx->loaded_gpu_layers < 0));
+    attach_optimal_threadpools_locked(ctx, is_full_gpu);
+    return true;
+}
+
 void free_model_resources_locked(infer_ctx* ctx) {
     detach_and_free_threadpools_locked(ctx);
     free_draft_resources_locked(ctx);
+    free_loras_locked(ctx);
     if (ctx->reusable_batch_cap > 0) {
         llama_batch_free(ctx->reusable_batch);
         ctx->reusable_batch     = llama_batch{};
@@ -3350,10 +3541,9 @@ void free_model_resources_locked(infer_ctx* ctx) {
         llama_free(ctx->lctx);
         ctx->lctx = nullptr;
     }
-    if (ctx->model) {
-        llama_model_free(ctx->model);
-        ctx->model = nullptr;
-    }
+    ctx->shared_model.reset();
+    ctx->model = nullptr;
+    ctx->prompt_lookup_enabled  = false;
     ctx->special_lookup.clear();
     ctx->model_fingerprint      = 0;
     ctx->n_ctx                  = 0;
@@ -3497,6 +3687,57 @@ bool draft_speculate_tokens(
         }
     }
     return !out_drafts.empty();
+}
+
+bool prompt_lookup_speculate(
+    const infer_ctx* ctx,
+    llama_token last_tok,
+    int32_t max_draft,
+    std::vector<llama_token>& out_drafts
+) {
+    out_drafts.clear();
+    if (!ctx || !ctx->prompt_lookup_enabled || max_draft <= 0) return false;
+    const auto& hist = ctx->active_kv_tokens;
+    const size_t n = hist.size();
+    const int32_t ng_min = std::clamp<int32_t>(ctx->prompt_lookup_ngram_min, 1, 8);
+    const int32_t ng_max = std::clamp<int32_t>(ctx->prompt_lookup_ngram_max, ng_min, 16);
+    if (n < static_cast<size_t>(ng_min)) return false;
+
+    const struct llama_vocab* vocab = ctx->model ? llama_model_get_vocab(ctx->model) : nullptr;
+
+    // Match longest suffix [hist[n-(ng-1) .. n-1], last_tok] earlier in hist
+    for (int32_t ng = ng_max; ng >= ng_min; --ng) {
+        if (n < static_cast<size_t>(ng)) continue;
+        const size_t prefix_len = static_cast<size_t>(ng - 1);
+        for (size_t i = n - 1; i >= prefix_len; --i) {
+            if (hist[i] != last_tok) {
+                if (i == prefix_len) break;
+                continue;
+            }
+            bool match = true;
+            for (size_t k = 0; k < prefix_len; ++k) {
+                if (hist[i - prefix_len + k] != hist[n - prefix_len + k]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match && i + 1 < n) {
+                const size_t avail = n - (i + 1);
+                const size_t take = std::min<size_t>(avail, static_cast<size_t>(max_draft));
+                out_drafts.reserve(take);
+                for (size_t t = 0; t < take; ++t) {
+                    const llama_token tok = hist[i + 1 + t];
+                    if (vocab && llama_vocab_is_eog(vocab, tok)) break;
+                    out_drafts.push_back(tok);
+                }
+                if (!out_drafts.empty()) {
+                    return true;
+                }
+            }
+            if (i == prefix_len) break;
+        }
+    }
+    return false;
 }
 
 bool execute_decode(
@@ -3710,10 +3951,14 @@ bool execute_decode(
     bool   have_first_tok = false;
     bool   has_pending_tok = false;
     llama_token pending_tok = LLAMA_TOKEN_NULL;
-    const bool use_speculative = (ctx->draft_lctx != nullptr &&
+    const bool use_draft_model = (ctx->draft_lctx != nullptr &&
                                   ctx->draft_model != nullptr &&
                                   ctx->draft_sampler != nullptr &&
-                                  ctx->n_draft_max > 0 &&
+                                  ctx->n_draft_max > 0);
+    const bool use_prompt_lookup = (!use_draft_model &&
+                                    ctx->prompt_lookup_enabled &&
+                                    ctx->prompt_lookup_draft_max > 0);
+    const bool use_speculative = ((use_draft_model || use_prompt_lookup) &&
                                   ctx->n_outputs_max_active >= 2u &&
                                   ctx->grammar_gbnf.empty());
     std::vector<llama_token> draft_toks;
@@ -3930,16 +4175,20 @@ bool execute_decode(
             break;
         }
 
-        // Speculative verification step when draft model is attached
+        // Speculative verification step when draft model or prompt-lookup is active
         if (use_speculative && !ctx->kv_shifted) {
+            const int32_t spec_max = use_draft_model ? ctx->n_draft_max : ctx->prompt_lookup_draft_max;
             const int32_t max_k = std::min<int32_t>({
-                ctx->n_draft_max,
+                spec_max,
                 static_cast<int32_t>(ctx->n_outputs_max_active) - 1,
                 token_limit - generated_tokens,
                 static_cast<int32_t>(ctx->n_ctx) - n_cur - 5,
                 effective_batch_cap - 1
             });
-            if (max_k >= 1 && draft_speculate_tokens(ctx, new_token_id, max_k, draft_toks)) {
+            const bool have_drafts = (max_k >= 1) && (use_draft_model
+                ? draft_speculate_tokens(ctx, new_token_id, max_k, draft_toks)
+                : prompt_lookup_speculate(ctx, new_token_id, max_k, draft_toks));
+            if (have_drafts) {
                 const int32_t m = static_cast<int32_t>(draft_toks.size());
                 batch.token[0]     = new_token_id;
                 batch.pos[0]       = static_cast<llama_pos>(n_cur);
@@ -4343,9 +4592,13 @@ infer_sampler_params infer_sampler_default_params(void) {
     p.top_p          = 0.90f;
     p.top_k          = 40;
     p.min_p          = 0.05f;
-    p.repeat_penalty = 1.00f;
-    p.repeat_last_n  = 64;
-    p.seed           = 0;
+    p.repeat_penalty     = 1.00f;
+    p.repeat_last_n      = 64;
+    p.seed               = 0;
+    p.dry_multiplier     = 0.0f;
+    p.dry_base           = 1.75f;
+    p.dry_allowed_length = 2;
+    p.dry_penalty_last_n = -1;
     return p;
 }
 
@@ -4466,7 +4719,9 @@ bool infer_inspect_gguf(const char* path, const infer_model_params* params, infe
 
         GgufModelMeta meta{};
         std::string err;
-        if (!inspect_gguf_metadata(path, meta, err)) {
+        std::string resolved_path;
+        if (!resolve_gguf_first_split_path(path, resolved_path, err) ||
+            !inspect_gguf_metadata(resolved_path.c_str(), meta, err)) {
             infer_gguf_plan fail_plan{};
             fail_plan.can_load = false;
             copy_cstr_trunc(fail_plan.reason, sizeof(fail_plan.reason), err.c_str());
@@ -4509,6 +4764,7 @@ bool infer_recommend_model_params_ex(const char* model_path, infer_profile profi
                 p.kv_type_k     = INFER_KV_TYPE_DEFAULT;
                 p.kv_type_v     = INFER_KV_TYPE_DEFAULT;
                 p.offload_kqv   = 1;
+                p.prompt_lookup = true;
                 break;
             case INFER_PROFILE_BALANCED:
                 p.n_gpu_layers  = -1;
@@ -4674,10 +4930,13 @@ bool infer_load_draft_model(infer_ctx* ctx, const char* draft_path, int32_t n_gp
 
         GgufModelMeta dmeta{};
         std::string derr;
-        if (!inspect_gguf_metadata(draft_path, dmeta, derr)) {
+        std::string resolved_draft_path;
+        if (!resolve_gguf_first_split_path(draft_path, resolved_draft_path, derr) ||
+            !inspect_gguf_metadata(resolved_draft_path.c_str(), dmeta, derr)) {
             ctx->set_error("Draft model inspection failed: " + derr);
             return false;
         }
+        draft_path = resolved_draft_path.c_str();
 
         const int32_t draft_max = (n_draft_max > 0) ? std::clamp<int32_t>(n_draft_max, 1, 15) : 5;
         const uint32_t needed_outputs = static_cast<uint32_t>(draft_max + 2);
@@ -4859,6 +5118,114 @@ bool infer_set_speculative_params(infer_ctx* ctx, int32_t n_draft_max, float p_m
     }
 }
 
+bool infer_set_prompt_lookup(infer_ctx* ctx, bool enabled, int32_t ngram_min, int32_t ngram_max, int32_t n_draft_max) {
+    if (!ctx) return false;
+    GenAcquireGuard gen_guard(ctx);
+    if (!gen_guard.acquired) {
+        ctx->set_error("Cannot configure prompt-lookup while context is busy.");
+        return false;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(ctx->ctx_mutex);
+        const int32_t ng_min = (ngram_min > 0) ? std::clamp<int32_t>(ngram_min, 1, 8) : 2;
+        const int32_t ng_max = (ngram_max > 0) ? std::clamp<int32_t>(ngram_max, ng_min, 16) : std::max(ng_min, 4);
+        const int32_t d_max  = (n_draft_max > 0) ? std::clamp<int32_t>(n_draft_max, 1, 15) : ctx->prompt_lookup_draft_max;
+
+        if (enabled && ctx->model && ctx->lctx) {
+            if (!ensure_target_ctx_caps_locked(ctx, static_cast<uint32_t>(d_max + 2), 1u)) {
+                ctx->set_error("Failed to reallocate context for prompt-lookup speculative outputs.");
+                return false;
+            }
+        }
+        ctx->prompt_lookup_enabled   = enabled;
+        ctx->prompt_lookup_ngram_min = ng_min;
+        ctx->prompt_lookup_ngram_max = ng_max;
+        ctx->prompt_lookup_draft_max = d_max;
+        return true;
+    } catch (const std::exception& e) {
+        ctx->set_error(e.what());
+        return false;
+    } catch (...) {
+        ctx->set_error("Unknown exception in infer_set_prompt_lookup.");
+        return false;
+    }
+}
+
+bool infer_load_lora(infer_ctx* ctx, const char* path, float scale) {
+    if (!ctx) return false;
+    GenAcquireGuard gen_guard(ctx);
+    if (!gen_guard.acquired) {
+        ctx->set_error("Cannot load LoRA adapter while context is busy.");
+        return false;
+    }
+    if (!path || !*path) {
+        ctx->set_error("LoRA path cannot be null or empty.");
+        return false;
+    }
+    if (std::isnan(scale) || std::isinf(scale)) {
+        ctx->set_error("Invalid LoRA scale.");
+        return false;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(ctx->ctx_mutex);
+        if (!ctx->model || !ctx->lctx) {
+            ctx->set_error("Model and context must be loaded before applying LoRA adapters.");
+            return false;
+        }
+        for (auto& existing : ctx->loras) {
+            if (existing.path == path) {
+                const float prev_scale = existing.scale;
+                existing.scale = scale;
+                if (!apply_loras_to_lctx_locked(ctx)) {
+                    existing.scale = prev_scale;
+                    ctx->set_error("Failed to update LoRA adapter scale on context.");
+                    return false;
+                }
+                invalidate_kv(ctx);
+                return true;
+            }
+        }
+        struct llama_adapter_lora* adapter = llama_adapter_lora_init(ctx->model, path);
+        if (!adapter) {
+            ctx->set_error(std::string("Failed to load LoRA adapter from path: ") + path);
+            return false;
+        }
+        ctx->loras.push_back(LoadedLora{path, adapter, scale});
+        if (!apply_loras_to_lctx_locked(ctx)) {
+            ctx->loras.pop_back();
+            llama_adapter_lora_free(adapter);
+            (void)apply_loras_to_lctx_locked(ctx);
+            ctx->set_error("Failed to attach LoRA adapter to context.");
+            return false;
+        }
+        invalidate_kv(ctx);
+        return true;
+    } catch (const std::exception& e) {
+        ctx->set_error(e.what());
+        return false;
+    } catch (...) {
+        ctx->set_error("Unknown exception in infer_load_lora.");
+        return false;
+    }
+}
+
+bool infer_clear_loras(infer_ctx* ctx) {
+    if (!ctx) return false;
+    GenAcquireGuard gen_guard(ctx);
+    if (!gen_guard.acquired) {
+        ctx->set_error("Cannot clear LoRA adapters while context is busy.");
+        return false;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(ctx->ctx_mutex);
+        free_loras_locked(ctx);
+        invalidate_kv(ctx);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 infer_ctx* infer_init_ex(char* err_buf, size_t err_buf_size) {
     auto write_err = [err_buf, err_buf_size](const char* msg) {
         if (err_buf && err_buf_size > 0 && msg) {
@@ -5025,10 +5392,13 @@ bool infer_load_model_ex(infer_ctx* ctx, const char* path, const infer_model_par
         // Single-pass lightweight GGUF header inspection (no weight allocation, eliminates full double-load!)
         GgufModelMeta gmeta{};
         std::string inspect_err;
-        if (!inspect_gguf_metadata(path, gmeta, inspect_err)) {
+        std::string resolved_model_path;
+        if (!resolve_gguf_first_split_path(path, resolved_model_path, inspect_err) ||
+            !inspect_gguf_metadata(resolved_model_path.c_str(), gmeta, inspect_err)) {
             ctx->set_error(inspect_err);
             return false;
         }
+        path = resolved_model_path.c_str();
         if (internal_abort_cb(ctx)) {
             ctx->set_error("Model loading aborted.");
             return false;
@@ -5219,7 +5589,7 @@ bool infer_load_model_ex(infer_ctx* ctx, const char* path, const infer_model_par
                 const uint32_t desired_ubatch = (lp.n_ubatch > 0) ? lp.n_ubatch : DEFAULT_UBATCH_CAP;
 
                 uint32_t candidate_ctx = safe_ctx;
-                const uint32_t target_outputs_max = ctx->draft_lctx
+                const uint32_t target_outputs_max = (ctx->draft_lctx || lp.prompt_lookup)
                     ? static_cast<uint32_t>(std::max<int32_t>(16, ctx->n_draft_max + 2))
                     : 1u;
 
@@ -5434,12 +5804,26 @@ bool infer_load_model_ex(infer_ctx* ctx, const char* path, const infer_model_par
                         auto r_specials = collect_special_texts(llama_model_get_vocab(r_model.get()));
                         SpecialTokenLookup r_lookup;
                         r_lookup.build(r_specials);
-                        ctx->model                  = r_model.release();
+                        auto r_shared = std::make_shared<SharedModel>();
+                        r_shared->model             = r_model.release();
+                        r_shared->path              = backup_path;
+                        r_shared->params            = backup_params;
+                        r_shared->is_encoder_only   = rmeta.is_encoder_only;
+                        r_shared->n_head_kv         = rmeta.n_head_kv;
+                        r_shared->head_dim_k        = rmeta.head_dim_k;
+                        r_shared->head_dim_v        = rmeta.head_dim_v;
+                        r_shared->actual_gpu_layers = r_ngl;
+                        r_shared->backend_name      = r_be;
+                        r_shared->model_size_bytes  = llama_model_size(r_shared->model);
+                        r_shared->model_fingerprint = compute_model_fingerprint(r_shared->model);
+                        r_shared->special_lookup    = std::move(r_lookup);
+                        ctx->shared_model           = r_shared;
+                        ctx->model                  = r_shared->model;
                         ctx->lctx                   = r_lctx.release();
                         ctx->sampler                = r_sampler.release();
                         ctx->penalty_smpl           = r_pen;
-                        ctx->special_lookup         = std::move(r_lookup);
-                        ctx->model_fingerprint      = compute_model_fingerprint(ctx->model);
+                        ctx->special_lookup         = r_shared->special_lookup;
+                        ctx->model_fingerprint      = r_shared->model_fingerprint;
                         ctx->n_ctx                  = r_n_ctx;
                         ctx->loaded_model_path      = backup_path;
                         ctx->loaded_model_params    = backup_params;
@@ -5449,10 +5833,11 @@ bool infer_load_model_ex(infer_ctx* ctx, const char* path, const infer_model_par
                         ctx->n_threads_active       = r_tg;
                         ctx->n_threads_batch_active = r_tb;
                         ctx->flash_attn_active      = r_fa;
-                        ctx->model_size_bytes       = llama_model_size(ctx->model);
+                        ctx->model_size_bytes       = r_shared->model_size_bytes;
                         ctx->kv_cache_bytes_est     = r_kv;
                         ctx->backend_name           = r_be;
                         ctx->custom_chat_template   = backup_chat_tmpl;
+                        ctx->prompt_lookup_enabled  = backup_params.prompt_lookup;
                         const int32_t r_ml = llama_model_n_layer(ctx->model);
                         const bool r_full_gpu = (r_ngl != 0 && r_be != "CPU" && r_ml > 0 && (r_ngl > r_ml || r_ngl < 0));
                         attach_optimal_threadpools_locked(ctx, r_full_gpu);
@@ -5477,11 +5862,27 @@ bool infer_load_model_ex(infer_ctx* ctx, const char* path, const infer_model_par
 
         free_model_resources_locked(ctx);
 
-        ctx->model                  = new_model.release();
+        auto new_shared = std::make_shared<SharedModel>();
+        new_shared->model             = new_model.release();
+        new_shared->path              = path;
+        new_shared->params            = effective_mparams;
+        new_shared->params.chat_template = nullptr;
+        new_shared->is_encoder_only   = gmeta.is_encoder_only;
+        new_shared->n_head_kv         = gmeta.n_head_kv;
+        new_shared->head_dim_k        = gmeta.head_dim_k;
+        new_shared->head_dim_v        = gmeta.head_dim_v;
+        new_shared->actual_gpu_layers = actual_gpu_layers;
+        new_shared->backend_name      = active_backend;
+        new_shared->model_size_bytes  = model_bytes;
+        new_shared->model_fingerprint = new_fingerprint;
+        new_shared->special_lookup    = std::move(new_lookup);
+
+        ctx->shared_model           = new_shared;
+        ctx->model                  = new_shared->model;
         ctx->lctx                   = new_lctx.release();
         ctx->sampler                = new_sampler.release();
         ctx->penalty_smpl           = new_pen;
-        ctx->special_lookup         = std::move(new_lookup);
+        ctx->special_lookup         = new_shared->special_lookup;
         ctx->model_fingerprint      = new_fingerprint;
         ctx->n_ctx                  = new_n_ctx;
         ctx->n_past.store(0, std::memory_order_relaxed);
@@ -5499,7 +5900,8 @@ bool infer_load_model_ex(infer_ctx* ctx, const char* path, const infer_model_par
         ctx->model_size_bytes       = model_bytes;
         ctx->kv_cache_bytes_est     = active_kv_bytes;
         ctx->backend_name           = active_backend;
-        ctx->n_outputs_max_active   = 1u;
+        ctx->n_outputs_max_active   = effective_mparams.prompt_lookup ? 16u : 1u;
+        ctx->prompt_lookup_enabled  = effective_mparams.prompt_lookup;
         ctx->last_model_load_ms     = monotonic_ms() - t_load_start;
 
         // Pre-allocate reusable batch once at load time (zero per-turn allocation during inference)
@@ -5537,6 +5939,318 @@ bool infer_load_model(infer_ctx* ctx, const char* path, uint32_t requested_ctx) 
     params.requested_ctx       = requested_ctx;
     params.allow_ctx_reduction = (requested_ctx == 0);
     return infer_load_model_ex(ctx, path, &params);
+}
+
+infer_model* infer_model_load(const char* path, const infer_model_params* params, char* err_buf, size_t err_buf_size) {
+    auto write_err = [err_buf, err_buf_size](const char* msg) {
+        if (err_buf && err_buf_size > 0 && msg) {
+            copy_cstr_trunc(err_buf, err_buf_size, msg);
+        }
+    };
+    if (!path || !*path) {
+        write_err("Model path cannot be null or empty.");
+        return nullptr;
+    }
+    struct BackendRefGuard {
+        bool reffed = false;
+        ~BackendRefGuard() {
+            if (reffed) unref_llama_backend();
+        }
+    } bref_guard;
+    try {
+        std::string backend_err;
+        if (!ref_llama_backend(backend_err)) {
+            write_err(backend_err.c_str());
+            return nullptr;
+        }
+        bref_guard.reffed = true;
+
+        infer_model_params mparams = make_default_model_params();
+        if (params) {
+            if (params->struct_size == 0) {
+                write_err("Invalid infer_model_params struct_size (must be non-zero).");
+                return nullptr;
+            }
+            const size_t copy_sz = std::min<size_t>(params->struct_size, sizeof(infer_model_params));
+            std::memcpy(&mparams, params, copy_sz);
+            mparams.struct_size = sizeof(infer_model_params);
+        } else {
+            mparams.struct_size = sizeof(infer_model_params);
+            (void)infer_recommend_model_params_ex(path, INFER_PROFILE_BALANCED, &mparams);
+        }
+
+        if (mparams.flash_attn && mparams.flash_attn_mode == INFER_FLASH_ATTN_AUTO) {
+            mparams.flash_attn_mode = INFER_FLASH_ATTN_ENABLED;
+        }
+        if (mparams.backend_pref == INFER_BACKEND_CPU) {
+            mparams.n_gpu_layers = 0;
+        }
+
+        GgufModelMeta gmeta{};
+        std::string inspect_err;
+        std::string resolved_model_path;
+        if (!resolve_gguf_first_split_path(path, resolved_model_path, inspect_err) ||
+            !inspect_gguf_metadata(resolved_model_path.c_str(), gmeta, inspect_err)) {
+            write_err(inspect_err.c_str());
+            return nullptr;
+        }
+        path = resolved_model_path.c_str();
+
+        infer_gguf_plan plan{};
+        plan.struct_size = sizeof(infer_gguf_plan);
+        compute_gguf_plan_internal(gmeta, mparams, plan);
+        if (!plan.can_load) {
+            write_err(plan.reason);
+            return nullptr;
+        }
+
+        infer_model_params eff = mparams;
+        if (eff.n_gpu_layers < 0 || eff.n_gpu_layers >= 999) {
+            eff.n_gpu_layers = plan.recommended_gpu_layers;
+        }
+        if (eff.kv_type_k == INFER_KV_TYPE_DEFAULT) eff.kv_type_k = plan.recommended_kv_type_k;
+        if (eff.kv_type_v == INFER_KV_TYPE_DEFAULT) eff.kv_type_v = plan.recommended_kv_type_v;
+        if (plan.recommended_moe_cpu_experts) eff.moe_cpu_experts = true;
+        if (eff.requested_ctx == 0) eff.requested_ctx = plan.recommended_ctx;
+        if (eff.n_batch == 0) eff.n_batch = (eff.profile == INFER_PROFILE_MAX_MODEL_SIZE) ? 1024u : 2048u;
+        if (eff.n_ubatch == 0) eff.n_ubatch = (eff.profile == INFER_PROFILE_MAX_MODEL_SIZE) ? 256u : 512u;
+
+        const auto selected_gpu_devs = (eff.n_gpu_layers != 0 && eff.backend_pref != INFER_BACKEND_CPU)
+            ? enumerate_unique_gpu_devices(eff.backend_pref)
+            : std::vector<ggml_backend_dev_t>{};
+        std::vector<ggml_backend_dev_t> device_list;
+        if (!selected_gpu_devs.empty()) {
+            device_list = selected_gpu_devs;
+            device_list.push_back(nullptr);
+        }
+
+        bool has_split = false;
+        for (size_t i = 0; i < 128; ++i) {
+            if (eff.tensor_split[i] > 0.0f) { has_split = true; break; }
+        }
+
+        std::vector<struct llama_model_tensor_buft_override> buft_overrides;
+        const bool offload_ple_cpu = (gmeta.per_layer_embd_bytes > 0) &&
+                                     (eff.moe_cpu_experts || eff.profile == INFER_PROFILE_MAX_MODEL_SIZE);
+        if ((eff.moe_cpu_experts && gmeta.n_expert > 1 && gmeta.moe_expert_bytes > 0) || offload_ple_cpu) {
+            ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
+            if (cpu_buft) {
+                if (eff.moe_cpu_experts && gmeta.n_expert > 1 && gmeta.moe_expert_bytes > 0) {
+                    buft_overrides.push_back({ "blk\\.[0-9]+\\.ffn_(up|down|gate|gate_up)_exps\\..*", cpu_buft });
+                }
+                if (offload_ple_cpu) {
+                    buft_overrides.push_back({ "per_layer_token_embd\\..*", cpu_buft });
+                }
+                buft_overrides.push_back({ nullptr, nullptr });
+            }
+        }
+
+        const bool can_step_down = eff.allow_gpu_layer_reduction &&
+                                   (eff.n_gpu_layers < 0 || eff.n_gpu_layers >= 999 || eff.profile == INFER_PROFILE_MAX_MODEL_SIZE);
+        const int32_t min_ngl = eff.strict_gpu ? 1 : 0;
+        int32_t try_ngl = plan.recommended_gpu_layers;
+
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> lm(nullptr, &llama_model_free);
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            struct llama_model_params llama_mparams = llama_model_default_params();
+            llama_mparams.n_gpu_layers = try_ngl;
+            llama_mparams.main_gpu     = eff.main_gpu;
+            llama_mparams.split_mode   = static_cast<enum llama_split_mode>(eff.split_mode);
+            llama_mparams.tensor_split = has_split ? eff.tensor_split : nullptr;
+            apply_model_load_params(llama_mparams, eff.use_mmap, eff.use_mlock);
+            if constexpr (has_tensor_buft_overrides<struct llama_model_params>::value) {
+                if (!buft_overrides.empty()) llama_mparams.tensor_buft_overrides = buft_overrides.data();
+            }
+            if constexpr (has_model_devices<struct llama_model_params>::value) {
+                if (try_ngl != 0 && !device_list.empty()) llama_mparams.devices = device_list.data();
+            }
+            lm.reset(llama_model_load_from_file(path, llama_mparams));
+            if (lm) break;
+            if (can_step_down && try_ngl > min_ngl) {
+                try_ngl = std::max<int32_t>(min_ngl, try_ngl - std::max<int32_t>(2, try_ngl / 5));
+                continue;
+            }
+            break;
+        }
+        if (!lm) {
+            write_err((std::string("Failed to load shared model from path: ") + path).c_str());
+            return nullptr;
+        }
+
+        const int32_t ml = llama_model_n_layer(lm.get());
+        auto specials = collect_special_texts(llama_model_get_vocab(lm.get()));
+        SpecialTokenLookup lookup;
+        lookup.build(specials);
+
+        auto shared = std::make_shared<SharedModel>();
+        shared->model             = lm.release();
+        shared->path              = path;
+        shared->params            = eff;
+        shared->params.chat_template = nullptr;
+        shared->is_encoder_only   = gmeta.is_encoder_only;
+        shared->n_head_kv         = gmeta.n_head_kv;
+        shared->head_dim_k        = gmeta.head_dim_k;
+        shared->head_dim_v        = gmeta.head_dim_v;
+        shared->actual_gpu_layers = (try_ngl < 0) ? (ml + 1) : std::min<int32_t>(try_ngl, ml + 1);
+        shared->backend_name      = (shared->actual_gpu_layers > 0 && !selected_gpu_devs.empty())
+                                        ? std::string(dev_backend_name(selected_gpu_devs[0]))
+                                        : std::string("CPU");
+        shared->model_size_bytes  = llama_model_size(shared->model);
+        shared->model_fingerprint = compute_model_fingerprint(shared->model);
+        shared->special_lookup    = std::move(lookup);
+        shared->backend_reffed    = bref_guard.reffed;
+        bref_guard.reffed         = false;
+
+        auto* out = new infer_model();
+        out->shared = std::move(shared);
+        return out;
+    } catch (const std::exception& e) {
+        write_err(e.what());
+        return nullptr;
+    } catch (...) {
+        write_err("Unknown exception in infer_model_load.");
+        return nullptr;
+    }
+}
+
+void infer_model_free(infer_model* model) {
+    delete model;
+}
+
+infer_ctx* infer_ctx_create_from_model(infer_model* model, const infer_model_params* ctx_params, char* err_buf, size_t err_buf_size) {
+    auto write_err = [err_buf, err_buf_size](const char* msg) {
+        if (err_buf && err_buf_size > 0 && msg) {
+            copy_cstr_trunc(err_buf, err_buf_size, msg);
+        }
+    };
+    if (!model || !model->shared || !model->shared->model) {
+        write_err("Invalid shared infer_model handle.");
+        return nullptr;
+    }
+
+    infer_ctx* raw_ctx = infer_init_ex(err_buf, err_buf_size);
+    if (!raw_ctx) return nullptr;
+    std::unique_ptr<infer_ctx, decltype(&infer_free)> ctx_guard(raw_ctx, &infer_free);
+
+    try {
+        const double t0 = monotonic_ms();
+        const auto& sm = model->shared;
+        infer_model_params lp = sm->params;
+        if (ctx_params) {
+            if (ctx_params->struct_size == 0) {
+                write_err("Invalid infer_model_params struct_size (must be non-zero).");
+                return nullptr;
+            }
+            infer_model_params ov = make_default_model_params();
+            const size_t copy_sz = std::min<size_t>(ctx_params->struct_size, sizeof(infer_model_params));
+            std::memcpy(&ov, ctx_params, copy_sz);
+            if (ov.requested_ctx != 0) lp.requested_ctx = ov.requested_ctx;
+            if (ov.kv_type_k != INFER_KV_TYPE_DEFAULT) lp.kv_type_k = ov.kv_type_k;
+            if (ov.kv_type_v != INFER_KV_TYPE_DEFAULT) lp.kv_type_v = ov.kv_type_v;
+            if (ov.n_batch != 0) lp.n_batch = ov.n_batch;
+            if (ov.n_ubatch != 0) lp.n_ubatch = ov.n_ubatch;
+            if (ov.n_threads != 0) lp.n_threads = ov.n_threads;
+            if (ov.n_threads_batch != 0) lp.n_threads_batch = ov.n_threads_batch;
+            if (ov.flash_attn) lp.flash_attn_mode = INFER_FLASH_ATTN_ENABLED;
+            else if (ov.flash_attn_mode != INFER_FLASH_ATTN_AUTO) lp.flash_attn_mode = ov.flash_attn_mode;
+            if (ov.offload_kqv != -1) lp.offload_kqv = ov.offload_kqv;
+            lp.enable_perf   = ov.enable_perf;
+            lp.prompt_lookup = ov.prompt_lookup;
+            lp.chat_template = ov.chat_template;
+        }
+
+        const enum ggml_type tk = map_kv_type(lp.kv_type_k);
+        const enum ggml_type tv = map_kv_type(lp.kv_type_v);
+        int32_t resolved_fa = lp.flash_attn_mode;
+        if ((tv == GGML_TYPE_Q8_0 || tv == GGML_TYPE_Q4_0) && resolved_fa == INFER_FLASH_ATTN_DISABLED) {
+            resolved_fa = INFER_FLASH_ATTN_AUTO;
+        }
+
+        const int32_t ml = llama_model_n_layer(sm->model);
+        const bool has_gpu = (sm->actual_gpu_layers != 0) && (sm->backend_name != "CPU");
+        const bool full_gpu = has_gpu && (ml > 0) && (sm->actual_gpu_layers > ml || sm->actual_gpu_layers < 0);
+        const int32_t tg = (lp.n_threads > 0) ? std::min<int32_t>(lp.n_threads, 256) : pick_threads(full_gpu, false);
+        const int32_t tb = (lp.n_threads_batch > 0) ? std::min<int32_t>(lp.n_threads_batch, 256) : pick_threads(full_gpu, true);
+
+        const uint32_t req_ctx = calculate_safe_n_ctx(sm->model, lp.requested_ctx, sm->actual_gpu_layers, tk, tv, &lp);
+        const uint32_t desired_batch = (lp.n_batch > 0) ? lp.n_batch : DEFAULT_BATCH_CAP;
+        const uint32_t desired_ubatch = (lp.n_ubatch > 0) ? lp.n_ubatch : DEFAULT_UBATCH_CAP;
+        const uint32_t out_max = lp.prompt_lookup ? 16u : 1u;
+
+        struct llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = std::max<uint32_t>(256u, req_ctx);
+        cparams.n_batch         = std::min<uint32_t>(cparams.n_ctx, desired_batch);
+        cparams.n_ubatch        = std::min<uint32_t>(cparams.n_batch, desired_ubatch);
+        cparams.n_seq_max       = 1;
+        cparams.kv_unified      = true;
+        cparams.type_k          = tk;
+        cparams.type_v          = tv;
+        cparams.n_threads       = tg;
+        cparams.n_threads_batch = tb;
+        cparams.offload_kqv     = (lp.offload_kqv != 0);
+        cparams.no_perf         = !lp.enable_perf;
+        apply_flash_attn_mode_param(cparams, resolved_fa);
+        if (!sm->is_encoder_only) {
+            apply_n_outputs_max_param(cparams, out_max);
+        }
+
+        std::unique_ptr<llama_context, decltype(&llama_free)> lctx(
+            llama_init_from_model(sm->model, cparams), &llama_free);
+        if (!lctx) {
+            write_err("Failed to allocate llama_context from shared infer_model.");
+            return nullptr;
+        }
+        llama_set_abort_callback(lctx.get(), internal_abort_cb, raw_ctx);
+
+        const uint32_t actual_n_ctx = llama_n_ctx_seq(lctx.get());
+        std::string serr;
+        struct llama_sampler* pen = nullptr;
+        UniqueSampler sampler = create_sampler(
+            raw_ctx->sampler_params, sm->model, actual_n_ctx, raw_ctx->grammar_gbnf, serr, &pen);
+        if (!sampler) {
+            write_err(serr.c_str());
+            return nullptr;
+        }
+
+        raw_ctx->shared_model           = sm;
+        raw_ctx->model                  = sm->model;
+        raw_ctx->lctx                   = lctx.release();
+        raw_ctx->sampler                = sampler.release();
+        raw_ctx->penalty_smpl           = pen;
+        raw_ctx->special_lookup         = sm->special_lookup;
+        raw_ctx->model_fingerprint      = sm->model_fingerprint;
+        raw_ctx->n_ctx                  = actual_n_ctx;
+        raw_ctx->loaded_model_path      = sm->path;
+        raw_ctx->loaded_model_params    = lp;
+        raw_ctx->loaded_model_params.chat_template = nullptr;
+        raw_ctx->loaded_gpu_layers      = sm->actual_gpu_layers;
+        raw_ctx->n_batch_active         = llama_n_batch(raw_ctx->lctx);
+        raw_ctx->n_ubatch_active        = llama_n_ubatch(raw_ctx->lctx);
+        raw_ctx->n_threads_active       = tg;
+        raw_ctx->n_threads_batch_active = tb;
+        raw_ctx->flash_attn_active      = (resolved_fa != INFER_FLASH_ATTN_DISABLED);
+        raw_ctx->model_size_bytes       = sm->model_size_bytes;
+        raw_ctx->kv_cache_bytes_est     = static_cast<uint64_t>(actual_n_ctx) *
+            calc_kv_bytes_per_layer_token(sm->n_head_kv, sm->head_dim_k, sm->head_dim_v, tk, tv) *
+            static_cast<uint64_t>(std::max<int32_t>(0, ml));
+        raw_ctx->backend_name           = sm->backend_name;
+        raw_ctx->n_outputs_max_active   = out_max;
+        raw_ctx->prompt_lookup_enabled  = lp.prompt_lookup;
+        raw_ctx->last_model_load_ms     = monotonic_ms() - t0;
+        if (lp.chat_template) {
+            raw_ctx->custom_chat_template = lp.chat_template;
+        }
+        (void)ensure_reusable_batch(raw_ctx, static_cast<int32_t>(std::max<uint32_t>(1u, raw_ctx->n_batch_active)));
+        attach_optimal_threadpools_locked(raw_ctx, full_gpu);
+
+        return ctx_guard.release();
+    } catch (const std::exception& e) {
+        write_err(e.what());
+        return nullptr;
+    } catch (...) {
+        write_err("Unknown exception in infer_ctx_create_from_model.");
+        return nullptr;
+    }
 }
 
 bool infer_set_sampler(infer_ctx* ctx, const infer_sampler_params* params) {
@@ -6357,6 +7071,371 @@ bool infer_get_embeddings_ex(infer_ctx* ctx, const char* text, float* out_vec, s
 
 bool infer_get_embeddings(infer_ctx* ctx, const char* text, float* out_vec, size_t vec_len) {
     return infer_get_embeddings_ex(ctx, text, out_vec, vec_len, false);
+}
+
+bool infer_get_embeddings_batch(infer_ctx* ctx, const char* const* texts, size_t num_texts, float* out_vecs, size_t stride_floats, bool normalize) {
+    if (!ctx) return false;
+    if (num_texts == 0) return true;
+    if (!texts || !out_vecs) {
+        ctx->set_error("texts and out_vecs cannot be null.");
+        ctx->last_success.store(false, std::memory_order_release);
+        return false;
+    }
+    for (size_t i = 0; i < num_texts; ++i) {
+        if (!texts[i]) {
+            ctx->set_error("Input text entry cannot be null.");
+            ctx->last_success.store(false, std::memory_order_release);
+            return false;
+        }
+    }
+
+    GenAcquireGuard gen_guard(ctx);
+    if (!gen_guard.acquired) {
+        ctx->set_error("Context is busy.");
+        return false;
+    }
+    ctx->abort_flag.store(false, std::memory_order_release);
+    ctx->clear_error();
+    ctx->last_success.store(false, std::memory_order_release);
+
+    try {
+        std::lock_guard<std::mutex> lock(ctx->ctx_mutex);
+        ThreadpoolPauseGuard tp_pause_guard{ctx};
+        if (!ctx->model || !ctx->lctx) {
+            ctx->set_error("Model and context must be active to generate embeddings.");
+            return false;
+        }
+        const struct llama_vocab* vocab = llama_model_get_vocab(ctx->model);
+        const int n_embd = llama_model_n_embd(ctx->model);
+        if (!vocab || n_embd <= 0) {
+            ctx->set_error("Model has no vocabulary or invalid embedding dimension.");
+            return false;
+        }
+        const size_t stride = (stride_floats == 0) ? static_cast<size_t>(n_embd) : stride_floats;
+        if (stride < static_cast<size_t>(n_embd)) {
+            ctx->set_error("Output stride smaller than model embedding dimension.");
+            return false;
+        }
+
+        const bool is_pooled = (llama_pooling_type(ctx->lctx) != LLAMA_POOLING_TYPE_NONE);
+        const int effective_batch_cap = static_cast<int>(llama_n_batch(ctx->lctx));
+        if (effective_batch_cap <= 0 || !ensure_reusable_batch(ctx, effective_batch_cap)) {
+            ctx->set_error("Failed to prepare reusable llama_batch buffers for batch embeddings.");
+            return false;
+        }
+
+        std::vector<std::vector<llama_token>> tok_lists(num_texts);
+        for (size_t i = 0; i < num_texts; ++i) {
+            const size_t tlen = std::strlen(texts[i]);
+            if (tlen > static_cast<size_t>(INT32_MAX) ||
+                !tokenize_checked(vocab, texts[i], tlen, want_bos(vocab, texts[i]), false, &tok_lists[i]) ||
+                tok_lists[i].empty()) {
+                ctx->set_error("Batch embedding tokenization failed or text is empty.");
+                return false;
+            }
+            if (is_pooled && tok_lists[i].size() > static_cast<size_t>(effective_batch_cap)) {
+                ctx->set_error("Batch embedding input exceeds batch size; pooled embeddings cannot be chunked.");
+                return false;
+            }
+        }
+
+        if (is_pooled) {
+            const uint32_t want_seqs = static_cast<uint32_t>(std::min<size_t>(num_texts, 32u));
+            if (!ensure_target_ctx_caps_locked(ctx, want_seqs, want_seqs)) {
+                ctx->set_error("Failed to configure multi-sequence context for batch embeddings.");
+                return false;
+            }
+        }
+
+        struct BatchEmbdGuard {
+            infer_ctx* c;
+            ~BatchEmbdGuard() {
+                llama_set_embeddings(c->lctx, false);
+                invalidate_kv(c);
+            }
+        } embd_guard{ctx};
+
+        auto write_norm_vec = [&](const float* src, float* dst) {
+            std::memcpy(dst, src, static_cast<size_t>(n_embd) * sizeof(float));
+            if (normalize) {
+                double norm_sq = 0.0;
+                for (int d = 0; d < n_embd; ++d) {
+                    norm_sq += static_cast<double>(dst[d]) * static_cast<double>(dst[d]);
+                }
+                const float inv = (norm_sq > 0.0) ? static_cast<float>(1.0 / std::sqrt(norm_sq)) : 0.0f;
+                for (int d = 0; d < n_embd; ++d) dst[d] *= inv;
+            }
+        };
+
+        struct llama_batch& batch = ctx->reusable_batch;
+        const uint32_t seq_cap = std::max<uint32_t>(1u, llama_n_seq_max(ctx->lctx));
+
+        if (is_pooled) {
+            llama_set_embeddings(ctx->lctx, true);
+            size_t idx = 0;
+            while (idx < num_texts) {
+                if (ctx->abort_flag.load(std::memory_order_relaxed)) {
+                    ctx->set_error("Batch embedding generation aborted.");
+                    return false;
+                }
+                llama_memory_clear(llama_get_memory(ctx->lctx), false);
+                int32_t total_toks = 0;
+                size_t batch_end = idx;
+                while (batch_end < num_texts &&
+                       (batch_end - idx) < static_cast<size_t>(seq_cap) &&
+                       total_toks + static_cast<int32_t>(tok_lists[batch_end].size()) <= effective_batch_cap) {
+                    total_toks += static_cast<int32_t>(tok_lists[batch_end].size());
+                    ++batch_end;
+                }
+                int32_t cursor = 0;
+                for (size_t k = idx; k < batch_end; ++k) {
+                    const llama_seq_id sid = static_cast<llama_seq_id>(k - idx);
+                    const auto& tks = tok_lists[k];
+                    for (size_t p = 0; p < tks.size(); ++p) {
+                        batch.token[cursor]     = tks[p];
+                        batch.pos[cursor]       = static_cast<llama_pos>(p);
+                        batch.n_seq_id[cursor]  = 1;
+                        batch.seq_id[cursor][0] = sid;
+                        batch.logits[cursor]    = (p + 1 == tks.size());
+                        ++cursor;
+                    }
+                }
+                batch.n_tokens = cursor;
+                if (llama_decode(ctx->lctx, batch) != 0) {
+                    ctx->set_error("llama_decode failed during batch embedding generation.");
+                    return false;
+                }
+                for (size_t k = idx; k < batch_end; ++k) {
+                    const llama_seq_id sid = static_cast<llama_seq_id>(k - idx);
+                    const float* emb = llama_get_embeddings_seq(ctx->lctx, sid);
+                    if (!emb) {
+                        ctx->set_error("Failed to retrieve pooled batch embedding.");
+                        return false;
+                    }
+                    write_norm_vec(emb, out_vecs + k * stride);
+                }
+                idx = batch_end;
+            }
+        } else {
+            for (size_t k = 0; k < num_texts; ++k) {
+                if (ctx->abort_flag.load(std::memory_order_relaxed)) {
+                    ctx->set_error("Batch embedding generation aborted.");
+                    return false;
+                }
+                llama_memory_clear(llama_get_memory(ctx->lctx), false);
+                const auto& tks = tok_lists[k];
+                if (tks.size() > 1) {
+                    llama_set_embeddings(ctx->lctx, false);
+                    const size_t prefix_count = tks.size() - 1;
+                    for (size_t i = 0; i < prefix_count; ) {
+                        const int chunk = std::min<int>(effective_batch_cap, static_cast<int>(prefix_count - i));
+                        batch.n_tokens = chunk;
+                        for (int j = 0; j < chunk; ++j) {
+                            const size_t tidx  = i + static_cast<size_t>(j);
+                            batch.token[j]     = tks[tidx];
+                            batch.pos[j]       = static_cast<llama_pos>(tidx);
+                            batch.n_seq_id[j]  = 1;
+                            batch.seq_id[j][0] = 0;
+                            batch.logits[j]    = false;
+                        }
+                        if (llama_decode(ctx->lctx, batch) != 0) {
+                            ctx->set_error("Failed to decode prefix in batch embeddings.");
+                            return false;
+                        }
+                        i += static_cast<size_t>(chunk);
+                    }
+                }
+                llama_set_embeddings(ctx->lctx, true);
+                batch.n_tokens     = 1;
+                batch.token[0]     = tks.back();
+                batch.pos[0]       = static_cast<llama_pos>(tks.size() - 1);
+                batch.n_seq_id[0]  = 1;
+                batch.seq_id[0][0] = 0;
+                batch.logits[0]    = true;
+                if (llama_decode(ctx->lctx, batch) != 0) {
+                    ctx->set_error("Failed to decode final token in batch embeddings.");
+                    return false;
+                }
+                const float* emb = llama_get_embeddings_ith(ctx->lctx, -1);
+                if (!emb) {
+                    ctx->set_error("Failed to retrieve causal batch embedding.");
+                    return false;
+                }
+                write_norm_vec(emb, out_vecs + k * stride);
+            }
+        }
+
+        ctx->last_success.store(true, std::memory_order_release);
+        return true;
+    } catch (const std::exception& e) {
+        ctx->set_error(e.what());
+        return false;
+    } catch (...) {
+        ctx->set_error("Unknown exception during infer_get_embeddings_batch.");
+        return false;
+    }
+}
+
+int32_t infer_get_pooling_type(infer_ctx* ctx) {
+    if (!ctx || !ctx->lctx) return -1;
+    std::lock_guard<std::mutex> lock(ctx->ctx_mutex);
+    return ctx->lctx ? static_cast<int32_t>(llama_pooling_type(ctx->lctx)) : -1;
+}
+
+bool infer_rerank(infer_ctx* ctx, const char* query, const char* const* documents, size_t num_docs, float* out_scores) {
+    if (!ctx) return false;
+    if (num_docs == 0) return true;
+    if (!query || !documents || !out_scores) {
+        ctx->set_error("query, documents, and out_scores cannot be null.");
+        ctx->last_success.store(false, std::memory_order_release);
+        return false;
+    }
+    for (size_t i = 0; i < num_docs; ++i) {
+        if (!documents[i]) {
+            ctx->set_error("Document entry cannot be null.");
+            ctx->last_success.store(false, std::memory_order_release);
+            return false;
+        }
+    }
+
+    GenAcquireGuard gen_guard(ctx);
+    if (!gen_guard.acquired) {
+        ctx->set_error("Context is busy.");
+        return false;
+    }
+    ctx->abort_flag.store(false, std::memory_order_release);
+    ctx->clear_error();
+    ctx->last_success.store(false, std::memory_order_release);
+
+    try {
+        std::lock_guard<std::mutex> lock(ctx->ctx_mutex);
+        ThreadpoolPauseGuard tp_pause_guard{ctx};
+        if (!ctx->model || !ctx->lctx) {
+            ctx->set_error("Model and context must be active for reranking.");
+            return false;
+        }
+        if (llama_pooling_type(ctx->lctx) != LLAMA_POOLING_TYPE_RANK) {
+            ctx->set_error("Loaded model is not a reranker (pooling_type != LLAMA_POOLING_TYPE_RANK).");
+            return false;
+        }
+        const struct llama_vocab* vocab = llama_model_get_vocab(ctx->model);
+        if (!vocab) {
+            ctx->set_error("Model has no vocabulary.");
+            return false;
+        }
+
+        const int effective_batch_cap = static_cast<int>(llama_n_batch(ctx->lctx));
+        if (effective_batch_cap <= 0 || !ensure_reusable_batch(ctx, effective_batch_cap)) {
+            ctx->set_error("Failed to prepare batch buffers for reranking.");
+            return false;
+        }
+
+        std::vector<llama_token> q_toks;
+        if (!tokenize_checked(vocab, query, std::strlen(query), false, false, &q_toks)) {
+            ctx->set_error("Failed to tokenize rerank query.");
+            return false;
+        }
+
+        const llama_token bos = llama_vocab_bos(vocab);
+        const llama_token sep = llama_vocab_sep(vocab);
+        const llama_token eos = llama_vocab_eos(vocab);
+
+        std::vector<std::vector<llama_token>> pair_toks(num_docs);
+        for (size_t i = 0; i < num_docs; ++i) {
+            std::vector<llama_token> d_toks;
+            if (!tokenize_checked(vocab, documents[i], std::strlen(documents[i]), false, false, &d_toks)) {
+                ctx->set_error("Failed to tokenize rerank document.");
+                return false;
+            }
+            auto& pair = pair_toks[i];
+            if (bos != LLAMA_TOKEN_NULL) pair.push_back(bos);
+            pair.insert(pair.end(), q_toks.begin(), q_toks.end());
+            if (sep != LLAMA_TOKEN_NULL) {
+                pair.push_back(sep);
+                pair.push_back(sep);
+            } else if (eos != LLAMA_TOKEN_NULL) {
+                pair.push_back(eos);
+            }
+            pair.insert(pair.end(), d_toks.begin(), d_toks.end());
+            if (eos != LLAMA_TOKEN_NULL) pair.push_back(eos);
+            if (pair.empty() || pair.size() > static_cast<size_t>(effective_batch_cap)) {
+                ctx->set_error("Rerank query+document pair exceeds context batch size.");
+                return false;
+            }
+        }
+
+        const uint32_t want_seqs = static_cast<uint32_t>(std::min<size_t>(num_docs, 32u));
+        if (!ensure_target_ctx_caps_locked(ctx, want_seqs, want_seqs)) {
+            ctx->set_error("Failed to configure multi-sequence context for reranking.");
+            return false;
+        }
+
+        struct RerankGuard {
+            infer_ctx* c;
+            ~RerankGuard() {
+                llama_set_embeddings(c->lctx, false);
+                invalidate_kv(c);
+            }
+        } rerank_guard{ctx};
+
+        llama_set_embeddings(ctx->lctx, true);
+        struct llama_batch& batch = ctx->reusable_batch;
+        const uint32_t seq_cap = std::max<uint32_t>(1u, llama_n_seq_max(ctx->lctx));
+
+        size_t idx = 0;
+        while (idx < num_docs) {
+            if (ctx->abort_flag.load(std::memory_order_relaxed)) {
+                ctx->set_error("Reranking aborted.");
+                return false;
+            }
+            llama_memory_clear(llama_get_memory(ctx->lctx), false);
+            int32_t total_toks = 0;
+            size_t batch_end = idx;
+            while (batch_end < num_docs &&
+                   (batch_end - idx) < static_cast<size_t>(seq_cap) &&
+                   total_toks + static_cast<int32_t>(pair_toks[batch_end].size()) <= effective_batch_cap) {
+                total_toks += static_cast<int32_t>(pair_toks[batch_end].size());
+                ++batch_end;
+            }
+            int32_t cursor = 0;
+            for (size_t k = idx; k < batch_end; ++k) {
+                const llama_seq_id sid = static_cast<llama_seq_id>(k - idx);
+                const auto& tks = pair_toks[k];
+                for (size_t p = 0; p < tks.size(); ++p) {
+                    batch.token[cursor]     = tks[p];
+                    batch.pos[cursor]       = static_cast<llama_pos>(p);
+                    batch.n_seq_id[cursor]  = 1;
+                    batch.seq_id[cursor][0] = sid;
+                    batch.logits[cursor]    = (p + 1 == tks.size());
+                    ++cursor;
+                }
+            }
+            batch.n_tokens = cursor;
+            if (llama_decode(ctx->lctx, batch) != 0) {
+                ctx->set_error("llama_decode failed during reranking.");
+                return false;
+            }
+            for (size_t k = idx; k < batch_end; ++k) {
+                const llama_seq_id sid = static_cast<llama_seq_id>(k - idx);
+                const float* rank = llama_get_embeddings_seq(ctx->lctx, sid);
+                if (!rank) {
+                    ctx->set_error("Failed to retrieve reranker score.");
+                    return false;
+                }
+                out_scores[k] = rank[0];
+            }
+            idx = batch_end;
+        }
+
+        ctx->last_success.store(true, std::memory_order_release);
+        return true;
+    } catch (const std::exception& e) {
+        ctx->set_error(e.what());
+        return false;
+    } catch (...) {
+        ctx->set_error("Unknown exception during infer_rerank.");
+        return false;
+    }
 }
 
 void infer_abort(infer_ctx* ctx) {
