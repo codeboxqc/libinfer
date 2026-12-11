@@ -342,9 +342,9 @@ int main(int argc, char** argv) {
         } else if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc) {
             const char* p = argv[++i];
             use_profile = true;
-            if (strcmp(p, "speed") == 0) prof = INFER_PROFILE_MAX_SPEED;
+            if (strcmp(p, "speed") == 0 || strcmp(p, "max_speed") == 0) prof = INFER_PROFILE_MAX_SPEED;
             else if (strcmp(p, "balanced") == 0) prof = INFER_PROFILE_BALANCED;
-            else if (strcmp(p, "maxsize") == 0) prof = INFER_PROFILE_MAX_MODEL_SIZE;
+            else if (strcmp(p, "maxsize") == 0 || strcmp(p, "max_size") == 0) prof = INFER_PROFILE_MAX_MODEL_SIZE;
             else prof = INFER_PROFILE_DEFAULT;
         } else if (strcmp(argv[i], "-ngl") == 0 && i + 1 < argc) {
             mp.n_gpu_layers = (int32_t)strtol(argv[++i], NULL, 10);

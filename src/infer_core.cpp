@@ -3958,7 +3958,13 @@ bool execute_decode(
     const bool use_prompt_lookup = (!use_draft_model &&
                                     ctx->prompt_lookup_enabled &&
                                     ctx->prompt_lookup_draft_max > 0);
-    const bool use_speculative = ((use_draft_model || use_prompt_lookup) &&
+    const bool mem_supports_rollback =
+        ctx->model && ctx->lctx &&
+        !llama_model_is_recurrent(ctx->model) &&
+        !llama_model_is_hybrid(ctx->model) &&
+        llama_memory_can_shift(llama_get_memory(ctx->lctx));
+    const bool use_speculative = (mem_supports_rollback &&
+                                  (use_draft_model || use_prompt_lookup) &&
                                   ctx->n_outputs_max_active >= 2u &&
                                   ctx->grammar_gbnf.empty());
     std::vector<llama_token> draft_toks;
