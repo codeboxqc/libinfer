@@ -355,6 +355,33 @@ int main(int argc, char** argv) {
         TEST_CHECK(infer_unload_model(ctx), "infer_unload_model succeeds cleanly");
     }
 
+    /* 12. Speculative decoding parity & lifecycle */
+    printf("\n[12] Speculative Decoding (Draft Model Load, Greedy Parity, Unload)\n");
+    {
+        infer_model_params cpu_mp = infer_model_default_params();
+        cpu_mp.n_gpu_layers  = 0;
+        cpu_mp.requested_ctx = 512;
+        cpu_mp.n_threads     = 4;
+        TEST_CHECK(infer_load_model_ex(ctx, model_path, &cpu_mp), "Load target model for speculative test");
+
+        infer_sampler_params gsp = infer_sampler_default_params();
+        gsp.temperature = 0.0f;
+        TEST_CHECK(infer_set_sampler(ctx, &gsp), "Set greedy sampler for speculative parity");
+
+        text_buf baseline_out = {0}, spec_out = {0};
+        TEST_CHECK(infer_generate_completion_v2(ctx, "2 + 2 =", 10, collect_v2, &baseline_out),
+                   "Baseline completion succeeds");
+
+        TEST_CHECK(infer_load_draft_model(ctx, model_path, 0, 4), "infer_load_draft_model succeeds");
+        TEST_CHECK(infer_set_speculative_params(ctx, 5, 0.0f), "infer_set_speculative_params succeeds");
+        TEST_CHECK(infer_memory_clear(ctx), "Clear memory before speculative run");
+        TEST_CHECK(infer_generate_completion_v2(ctx, "2 + 2 =", 10, collect_v2, &spec_out),
+                   "Speculative completion succeeds");
+        TEST_CHECK(strcmp(baseline_out.data, spec_out.data) == 0,
+                   "Speculative decoding matches baseline output identically");
+        TEST_CHECK(infer_unload_draft_model(ctx), "infer_unload_draft_model succeeds");
+    }
+
     infer_free(ctx);
     printf("\n=== SUMMARY: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

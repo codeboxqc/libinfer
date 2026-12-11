@@ -1754,6 +1754,18 @@ struct infer_ctx {
     void (*threadpool_free_fn)(struct ggml_threadpool*)  = nullptr;
     void (*threadpool_pause_fn)(struct ggml_threadpool*) = nullptr;
 
+    // Optional draft model for speculative decoding
+    struct llama_model*      draft_model             = nullptr;
+    struct llama_context*    draft_lctx              = nullptr;
+    struct llama_sampler*    draft_sampler           = nullptr;
+    struct llama_batch       draft_batch{};
+    int32_t                  draft_batch_cap         = 0;
+    uint32_t                 draft_n_ctx             = 0;
+    int32_t                  n_draft_max             = 5;
+    float                    spec_p_min              = 0.0f;
+    std::vector<llama_token> draft_kv_tokens;
+    uint32_t                 n_outputs_max_active    = 1;
+
     infer_sampler_params     sampler_params{};
     infer_model_params       loaded_model_params{};
     std::string              loaded_model_path;
@@ -1829,7 +1841,11 @@ void invalidate_kv(infer_ctx* ctx) {
     if (ctx->lctx) {
         llama_memory_clear(llama_get_memory(ctx->lctx), false);
     }
+    if (ctx->draft_lctx) {
+        llama_memory_clear(llama_get_memory(ctx->draft_lctx), false);
+    }
     ctx->active_kv_tokens.clear();
+    ctx->draft_kv_tokens.clear();
     ctx->n_past.store(0, std::memory_order_relaxed);
     ctx->n_keep = 0;
     ctx->kv_shifted = false;
@@ -2218,12 +2234,13 @@ struct GgufModelMeta {
     int32_t     pooling_type        = 0;
     bool        is_encoder_only     = false;
 
-    uint64_t    file_size_bytes     = 0;
-    uint64_t    total_weight_bytes  = 0;
-    uint64_t    token_embd_bytes    = 0;
-    uint64_t    output_weight_bytes = 0;
-    uint64_t    other_bytes         = 0;
-    uint64_t    moe_expert_bytes    = 0;
+    uint64_t    file_size_bytes      = 0;
+    uint64_t    total_weight_bytes   = 0;
+    uint64_t    token_embd_bytes     = 0;
+    uint64_t    per_layer_embd_bytes = 0;
+    uint64_t    output_weight_bytes  = 0;
+    uint64_t    other_bytes          = 0;
+    uint64_t    moe_expert_bytes     = 0;
     std::vector<uint64_t> layer_bytes;
     std::vector<uint64_t> layer_moe_expert_bytes;
 };
@@ -2296,7 +2313,11 @@ bool inspect_gguf_metadata(const char* path, GgufModelMeta& out, std::string& er
                     continue;
                 }
             }
-            if (std::strncmp(tname, "token_embd", 10) == 0 || std::strncmp(tname, "position_embd", 13) == 0) {
+            if (std::strncmp(tname, "per_layer_token_embd", 20) == 0) {
+                // Per-layer N-gram / PLE embedding tables (e.g. Qwen4 / Gemma-style) stay host-resident
+                out.per_layer_embd_bytes += tbytes;
+                out.token_embd_bytes     += tbytes;
+            } else if (std::strncmp(tname, "token_embd", 10) == 0 || std::strncmp(tname, "position_embd", 13) == 0) {
                 out.token_embd_bytes += tbytes;
             } else if (std::strncmp(tname, "output", 6) == 0) {
                 out.output_weight_bytes += tbytes;
@@ -2999,6 +3020,12 @@ void apply_flash_attn_mode_param(CtxParams& ctx_params, int32_t fa_mode) {
     }
 }
 
+template <typename T, typename = void>
+struct has_moe_cache_size : std::false_type {};
+
+template <typename T>
+struct has_moe_cache_size<T, std::void_t<decltype(std::declval<T&>().moe_cache_size)>> : std::true_type {};
+
 template <typename CtxParams = struct llama_context_params>
 void apply_n_outputs_max_param(CtxParams& ctx_params, uint32_t max_out) {
     if constexpr (has_n_outputs_max<CtxParams>::value) {
@@ -3006,6 +3033,17 @@ void apply_n_outputs_max_param(CtxParams& ctx_params, uint32_t max_out) {
     } else {
         (void)ctx_params;
         (void)max_out;
+    }
+}
+
+template <typename CtxParams = struct llama_context_params>
+void apply_moe_cache_size_param(CtxParams& ctx_params, size_t cache_bytes) {
+    if constexpr (has_moe_cache_size<CtxParams>::value) {
+        ctx_params.moe_cache_size      = cache_bytes;
+        ctx_params.moe_cache_cpu_share = 0.0f;
+    } else {
+        (void)ctx_params;
+        (void)cache_bytes;
     }
 }
 
@@ -3272,8 +3310,32 @@ bool validate_chat_messages(infer_ctx* ctx, const infer_chat_msg* msgs, size_t n
     return true;
 }
 
+void free_draft_resources_locked(infer_ctx* ctx) {
+    if (!ctx) return;
+    if (ctx->draft_batch_cap > 0) {
+        llama_batch_free(ctx->draft_batch);
+        ctx->draft_batch     = llama_batch{};
+        ctx->draft_batch_cap = 0;
+    }
+    if (ctx->draft_sampler) {
+        llama_sampler_free(ctx->draft_sampler);
+        ctx->draft_sampler = nullptr;
+    }
+    if (ctx->draft_lctx) {
+        llama_free(ctx->draft_lctx);
+        ctx->draft_lctx = nullptr;
+    }
+    if (ctx->draft_model) {
+        llama_model_free(ctx->draft_model);
+        ctx->draft_model = nullptr;
+    }
+    ctx->draft_n_ctx = 0;
+    ctx->draft_kv_tokens.clear();
+}
+
 void free_model_resources_locked(infer_ctx* ctx) {
     detach_and_free_threadpools_locked(ctx);
+    free_draft_resources_locked(ctx);
     if (ctx->reusable_batch_cap > 0) {
         llama_batch_free(ctx->reusable_batch);
         ctx->reusable_batch     = llama_batch{};
@@ -3311,6 +3373,130 @@ void free_model_resources_locked(infer_ctx* ctx) {
     ctx->model_size_bytes       = 0;
     ctx->kv_cache_bytes_est     = 0;
     ctx->backend_name           = "CPU";
+    ctx->n_outputs_max_active   = 1;
+}
+
+bool ensure_draft_batch(infer_ctx* ctx, int32_t cap) {
+    if (!ctx || cap <= 0) return false;
+    if (ctx->draft_batch_cap >= cap && ctx->draft_batch.token && ctx->draft_batch.pos &&
+        ctx->draft_batch.n_seq_id && ctx->draft_batch.seq_id && ctx->draft_batch.logits) {
+        return true;
+    }
+    if (ctx->draft_batch_cap > 0) {
+        llama_batch_free(ctx->draft_batch);
+        ctx->draft_batch = llama_batch{};
+        ctx->draft_batch_cap = 0;
+    }
+    struct llama_batch b = llama_batch_init(cap, 0, 1);
+    if (!b.token || !b.pos || !b.n_seq_id || !b.seq_id || !b.logits) {
+        llama_batch_free(b);
+        return false;
+    }
+    for (int32_t k = 0; k < cap; ++k) {
+        if (!b.seq_id[k]) {
+            llama_batch_free(b);
+            return false;
+        }
+    }
+    ctx->draft_batch     = b;
+    ctx->draft_batch_cap = cap;
+    return true;
+}
+
+// Synchronizes draft KV cache to target's active_kv_tokens + tail_tok, then drafts up to max_draft tokens.
+bool draft_speculate_tokens(
+    infer_ctx* ctx,
+    llama_token tail_tok,
+    int32_t max_draft,
+    std::vector<llama_token>& out_drafts
+) {
+    out_drafts.clear();
+    if (!ctx || !ctx->draft_lctx || !ctx->draft_model || !ctx->draft_sampler || max_draft <= 0) {
+        return false;
+    }
+    const size_t total_sync = ctx->active_kv_tokens.size() + 1;
+    if (total_sync + static_cast<size_t>(max_draft) + 2 >= static_cast<size_t>(ctx->draft_n_ctx)) {
+        return false;
+    }
+    const int32_t db_cap = static_cast<int32_t>(llama_n_batch(ctx->draft_lctx));
+    if (db_cap <= 0 || !ensure_draft_batch(ctx, db_cap)) {
+        return false;
+    }
+
+    // Find common prefix between draft_kv_tokens and [active_kv_tokens..., tail_tok]
+    size_t prefix = 0;
+    const size_t bound = std::min(ctx->draft_kv_tokens.size(), ctx->active_kv_tokens.size());
+    while (prefix < bound && ctx->draft_kv_tokens[prefix] == ctx->active_kv_tokens[prefix]) {
+        prefix++;
+    }
+    if (prefix == ctx->active_kv_tokens.size() &&
+        ctx->draft_kv_tokens.size() > prefix &&
+        ctx->draft_kv_tokens[prefix] == tail_tok) {
+        prefix++;
+    }
+    // Keep at least 1 token to re-evaluate logits if exact full match
+    if (prefix == total_sync && prefix > 0) {
+        prefix--;
+    }
+
+    if (prefix < ctx->draft_kv_tokens.size()) {
+        if (!llama_memory_seq_rm(llama_get_memory(ctx->draft_lctx), 0, static_cast<int>(prefix), -1)) {
+            llama_memory_clear(llama_get_memory(ctx->draft_lctx), false);
+            prefix = 0;
+        }
+        ctx->draft_kv_tokens.resize(prefix);
+    }
+
+    struct llama_batch& db = ctx->draft_batch;
+    // Prefill missing tokens into draft_lctx
+    for (size_t pos = prefix; pos < total_sync; ) {
+        if (ctx->abort_flag.load(std::memory_order_relaxed)) return false;
+        const int32_t chunk = std::min<int32_t>(db_cap, static_cast<int32_t>(total_sync - pos));
+        db.n_tokens = chunk;
+        for (int32_t j = 0; j < chunk; ++j) {
+            const size_t idx = pos + static_cast<size_t>(j);
+            const llama_token tk = (idx < ctx->active_kv_tokens.size()) ? ctx->active_kv_tokens[idx] : tail_tok;
+            db.token[j]     = tk;
+            db.pos[j]       = static_cast<llama_pos>(idx);
+            db.n_seq_id[j]  = 1;
+            db.seq_id[j][0] = 0;
+            db.logits[j]    = (idx == total_sync - 1);
+            ctx->draft_kv_tokens.push_back(tk);
+        }
+        if (llama_decode(ctx->draft_lctx, db) != 0) {
+            llama_memory_clear(llama_get_memory(ctx->draft_lctx), false);
+            ctx->draft_kv_tokens.clear();
+            return false;
+        }
+        pos += static_cast<size_t>(chunk);
+    }
+
+    const struct llama_vocab* dv = llama_model_get_vocab(ctx->draft_model);
+    int32_t d_cur = static_cast<int32_t>(total_sync);
+    llama_sampler_reset(ctx->draft_sampler);
+
+    for (int32_t k = 0; k < max_draft; ++k) {
+        if (ctx->abort_flag.load(std::memory_order_relaxed)) break;
+        const llama_token d_tok = llama_sampler_sample(ctx->draft_sampler, ctx->draft_lctx, -1);
+        if (dv && llama_vocab_is_eog(dv, d_tok)) {
+            break;
+        }
+        out_drafts.push_back(d_tok);
+        if (k + 1 < max_draft) {
+            db.token[0]     = d_tok;
+            db.pos[0]       = static_cast<llama_pos>(d_cur);
+            db.n_seq_id[0]  = 1;
+            db.seq_id[0][0] = 0;
+            db.logits[0]    = true;
+            db.n_tokens     = 1;
+            if (llama_decode(ctx->draft_lctx, db) != 0) {
+                break;
+            }
+            ctx->draft_kv_tokens.push_back(d_tok);
+            d_cur++;
+        }
+    }
+    return !out_drafts.empty();
 }
 
 bool execute_decode(
@@ -3522,6 +3708,15 @@ bool execute_decode(
     bool execution_success = true;
     double t_first_tok = 0.0;
     bool   have_first_tok = false;
+    bool   has_pending_tok = false;
+    llama_token pending_tok = LLAMA_TOKEN_NULL;
+    const bool use_speculative = (ctx->draft_lctx != nullptr &&
+                                  ctx->draft_model != nullptr &&
+                                  ctx->draft_sampler != nullptr &&
+                                  ctx->n_draft_max > 0 &&
+                                  ctx->n_outputs_max_active >= 2u &&
+                                  ctx->grammar_gbnf.empty());
+    std::vector<llama_token> draft_toks;
 
     auto rollback_stop_tokens = [&](size_t stop_byte_offset) {
         for (const auto& e : tok_log) {
@@ -3596,7 +3791,78 @@ bool execute_decode(
             ctx->n_past.store(n_cur, std::memory_order_relaxed);
         }
 
-        llama_token new_token_id = llama_sampler_sample(ctx->sampler, ctx->lctx, -1);
+        llama_token new_token_id = LLAMA_TOKEN_NULL;
+        if (has_pending_tok) {
+            new_token_id    = pending_tok;
+            has_pending_tok = false;
+        } else {
+            new_token_id = llama_sampler_sample(ctx->sampler, ctx->lctx, -1);
+        }
+
+        auto emit_token = [&](llama_token tok, bool& out_halted) -> bool {
+            out_halted = false;
+            int n_chars = llama_token_to_piece(vocab, tok, piece_buf.data(), static_cast<int32_t>(piece_buf.size() - 1), 0, false);
+            if (n_chars < 0) {
+                if (n_chars == INT32_MIN) {
+                    ctx->set_error("Token piece length overflow.");
+                    execution_success = false;
+                    return false;
+                }
+                piece_buf.resize(static_cast<size_t>(-n_chars) + 2);
+                n_chars = llama_token_to_piece(vocab, tok, piece_buf.data(), static_cast<int32_t>(piece_buf.size() - 1), 0, false);
+                if (n_chars < 0) {
+                    ctx->set_error("Token piece translation failed repeatedly.");
+                    execution_success = false;
+                    return false;
+                }
+            }
+
+            if (!have_first_tok) {
+                t_first_tok = monotonic_ms();
+                have_first_tok = true;
+                ctx->last_ttft_ms = t_first_tok - t_call_start;
+            }
+
+            if (n_chars > 0) {
+                piece_buf[static_cast<size_t>(n_chars)] = '\0';
+                cum_bytes += static_cast<size_t>(n_chars);
+                if (out_generated_text) {
+                    out_generated_text->append(piece_buf.data(), static_cast<size_t>(n_chars));
+                }
+
+                if (!out_buf.append_and_flush(piece_buf.data(), static_cast<size_t>(n_chars))) {
+                    if (out_buf.user_aborted()) {
+                        ctx->abort_flag.store(true, std::memory_order_release);
+                        ctx->set_error("Generation halted by stream callback.");
+                        execution_success = false;
+                    }
+                    out_halted = true;
+                }
+            }
+            generated_tokens++;
+            return true;
+        };
+
+        auto append_term_if_needed = [&]() {
+            if (append_to_existing_past && n_cur > 0 && !out_buf.user_aborted() && n_cur < static_cast<int>(ctx->n_ctx)) {
+                llama_token term_token = llama_vocab_eot(vocab);
+                if (term_token == LLAMA_TOKEN_NULL) {
+                    term_token = llama_vocab_eos(vocab);
+                }
+                if (term_token != LLAMA_TOKEN_NULL) {
+                    batch.token[0]     = term_token;
+                    batch.pos[0]       = static_cast<llama_pos>(n_cur);
+                    batch.n_seq_id[0]  = 1;
+                    batch.seq_id[0][0] = 0;
+                    batch.logits[0]    = false;
+                    batch.n_tokens     = 1;
+                    if (llama_decode(ctx->lctx, batch) == 0) {
+                        ctx->active_kv_tokens.push_back(term_token);
+                        n_cur++;
+                    }
+                }
+            }
+        };
 
         if (llama_vocab_is_eog(vocab, new_token_id)) {
             if (append_to_existing_past && n_cur > 0 && n_cur < static_cast<int>(ctx->n_ctx)) {
@@ -3614,70 +3880,17 @@ bool execute_decode(
             break;
         }
 
-        // Leave 1 byte for trailing NUL so StreamOutputBuffer can use its zero-copy fast path
-        int n_chars = llama_token_to_piece(vocab, new_token_id, piece_buf.data(), static_cast<int32_t>(piece_buf.size() - 1), 0, false);
-        if (n_chars < 0) {
-            if (n_chars == INT32_MIN) {
-                ctx->set_error("Token piece length overflow.");
-                execution_success = false;
-                break;
-            }
-            piece_buf.resize(static_cast<size_t>(-n_chars) + 2);
-            n_chars = llama_token_to_piece(vocab, new_token_id, piece_buf.data(), static_cast<int32_t>(piece_buf.size() - 1), 0, false);
-            if (n_chars < 0) {
-                ctx->set_error("Token piece translation failed repeatedly.");
-                execution_success = false;
-                break;
-            }
+        bool halted_by_stop_or_abort = false;
+        if (!emit_token(new_token_id, halted_by_stop_or_abort)) {
+            break;
         }
-
-        if (!have_first_tok) {
-            t_first_tok = monotonic_ms();
-            have_first_tok = true;
-            ctx->last_ttft_ms = t_first_tok - t_call_start;
-        }
-
-        if (n_chars > 0) {
-            piece_buf[static_cast<size_t>(n_chars)] = '\0';
-            cum_bytes += static_cast<size_t>(n_chars);
-            if (out_generated_text) {
-                out_generated_text->append(piece_buf.data(), static_cast<size_t>(n_chars));
+        if (halted_by_stop_or_abort) {
+            if (out_buf.hit_stop() && track_stops && !rolled_back) {
+                rollback_stop_tokens(out_buf.stop_offset());
             }
-
-            if (!out_buf.append_and_flush(piece_buf.data(), static_cast<size_t>(n_chars))) {
-                if (out_buf.user_aborted()) {
-                    ctx->abort_flag.store(true, std::memory_order_release);
-                    ctx->set_error("Generation halted by stream callback.");
-                    execution_success = false;
-                }
-
-                if (out_buf.hit_stop() && track_stops && !rolled_back) {
-                    rollback_stop_tokens(out_buf.stop_offset());
-                }
-
-                if (append_to_existing_past && n_cur > 0 && !out_buf.user_aborted() && n_cur < static_cast<int>(ctx->n_ctx)) {
-                    llama_token term_token = llama_vocab_eot(vocab);
-                    if (term_token == LLAMA_TOKEN_NULL) {
-                        term_token = llama_vocab_eos(vocab);
-                    }
-                    if (term_token != LLAMA_TOKEN_NULL) {
-                        batch.token[0]     = term_token;
-                        batch.pos[0]       = static_cast<llama_pos>(n_cur);
-                        batch.n_seq_id[0]  = 1;
-                        batch.seq_id[0][0] = 0;
-                        batch.logits[0]    = false;
-                        batch.n_tokens     = 1;
-                        if (llama_decode(ctx->lctx, batch) == 0) {
-                            ctx->active_kv_tokens.push_back(term_token);
-                            n_cur++;
-                        }
-                    }
-                }
-                break;
-            }
+            append_term_if_needed();
+            break;
         }
-
-        generated_tokens++;
 
         // Avoid wasted logits computation / double llama_decode on the final token at token_limit
         if (generated_tokens >= token_limit) {
@@ -3715,6 +3928,110 @@ bool execute_decode(
                 }
             }
             break;
+        }
+
+        // Speculative verification step when draft model is attached
+        if (use_speculative && !ctx->kv_shifted) {
+            const int32_t max_k = std::min<int32_t>({
+                ctx->n_draft_max,
+                static_cast<int32_t>(ctx->n_outputs_max_active) - 1,
+                token_limit - generated_tokens,
+                static_cast<int32_t>(ctx->n_ctx) - n_cur - 5,
+                effective_batch_cap - 1
+            });
+            if (max_k >= 1 && draft_speculate_tokens(ctx, new_token_id, max_k, draft_toks)) {
+                const int32_t m = static_cast<int32_t>(draft_toks.size());
+                batch.token[0]     = new_token_id;
+                batch.pos[0]       = static_cast<llama_pos>(n_cur);
+                batch.n_seq_id[0]  = 1;
+                batch.seq_id[0][0] = 0;
+                batch.logits[0]    = true;
+                for (int32_t j = 0; j < m; ++j) {
+                    batch.token[j + 1]     = draft_toks[static_cast<size_t>(j)];
+                    batch.pos[j + 1]       = static_cast<llama_pos>(n_cur + 1 + j);
+                    batch.n_seq_id[j + 1]  = 1;
+                    batch.seq_id[j + 1][0] = 0;
+                    batch.logits[j + 1]    = true;
+                }
+                batch.n_tokens = m + 1;
+
+                if (llama_decode(ctx->lctx, batch) != 0) {
+                    out_buf.flush_remaining();
+                    if (safe_kv_seq_rm(ctx, 0, n_cur, -1)) {
+                        ctx->n_past.store(n_cur, std::memory_order_relaxed);
+                    }
+                    ctx->set_error(ctx->abort_flag.load(std::memory_order_relaxed)
+                        ? "Generation aborted by caller."
+                        : "llama_decode failed during speculative verification.");
+                    const double t_fail = monotonic_ms();
+                    ctx->last_total_gen_ms = t_fail - t_call_start;
+                    ctx->last_eval_tokens  = static_cast<uint32_t>(generated_tokens);
+                    ctx->last_eval_ms      = have_first_tok ? (t_fail - t_first_tok) : 0.0;
+                    return false;
+                }
+
+                ctx->active_kv_tokens.push_back(new_token_id);
+                if (track_stops) tok_log.emplace_back(n_cur, cum_bytes);
+                n_cur++;
+
+                bool spec_break = false;
+                int32_t verified = 0;
+                for (; verified <= m; ++verified) {
+                    const llama_token target_tok = llama_sampler_sample(ctx->sampler, ctx->lctx, verified);
+                    if (verified < m &&
+                        target_tok == draft_toks[static_cast<size_t>(verified)] &&
+                        !llama_vocab_is_eog(vocab, target_tok)) {
+                        // Accepted draft token
+                        ctx->active_kv_tokens.push_back(target_tok);
+                        if (track_stops) tok_log.emplace_back(n_cur, cum_bytes);
+                        n_cur++;
+
+                        bool d_halt = false;
+                        if (!emit_token(target_tok, d_halt)) {
+                            spec_break = true;
+                            if (verified + 1 < m) {
+                                (void)safe_kv_seq_rm(ctx, 0, n_cur, -1);
+                            }
+                            break;
+                        }
+                        if (d_halt) {
+                            if (verified + 1 < m) {
+                                (void)safe_kv_seq_rm(ctx, 0, n_cur, -1);
+                            }
+                            if (out_buf.hit_stop() && track_stops && !rolled_back) {
+                                rollback_stop_tokens(out_buf.stop_offset());
+                            }
+                            append_term_if_needed();
+                            spec_break = true;
+                            break;
+                        }
+                        if (generated_tokens >= token_limit) {
+                            if (verified + 1 < m) {
+                                (void)safe_kv_seq_rm(ctx, 0, n_cur, -1);
+                            }
+                            append_term_if_needed();
+                            spec_break = true;
+                            break;
+                        }
+                    } else {
+                        // Either all m draft tokens accepted + bonus target_tok, or mismatch at verified
+                        if (verified < m) {
+                            if (!safe_kv_seq_rm(ctx, 0, n_cur, -1)) {
+                                ctx->set_error("KV rollback failed during speculative rejection.");
+                                execution_success = false;
+                                spec_break = true;
+                                break;
+                            }
+                        }
+                        pending_tok     = target_tok;
+                        has_pending_tok = true;
+                        break;
+                    }
+                }
+                ctx->n_past.store(n_cur, std::memory_order_relaxed);
+                if (spec_break) break;
+                continue;
+            }
         }
 
         batch.token[0]     = new_token_id;
@@ -4336,6 +4653,212 @@ bool infer_set_threads(infer_ctx* ctx, int32_t n_threads, int32_t n_threads_batc
     }
 }
 
+bool infer_load_draft_model(infer_ctx* ctx, const char* draft_path, int32_t n_gpu_layers, int32_t n_draft_max) {
+    if (!ctx) return false;
+    GenAcquireGuard gen_guard(ctx);
+    if (!gen_guard.acquired) {
+        ctx->set_error("Cannot load draft model while context is busy.");
+        return false;
+    }
+    if (!draft_path || !*draft_path) {
+        ctx->set_error("Draft model path cannot be null or empty.");
+        return false;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(ctx->ctx_mutex);
+        if (!ctx->model || !ctx->lctx) {
+            ctx->set_error("Target model must be loaded before loading a draft model.");
+            return false;
+        }
+        ctx->clear_error();
+
+        GgufModelMeta dmeta{};
+        std::string derr;
+        if (!inspect_gguf_metadata(draft_path, dmeta, derr)) {
+            ctx->set_error("Draft model inspection failed: " + derr);
+            return false;
+        }
+
+        const int32_t draft_max = (n_draft_max > 0) ? std::clamp<int32_t>(n_draft_max, 1, 15) : 5;
+        const uint32_t needed_outputs = static_cast<uint32_t>(draft_max + 2);
+
+        // If target context was created with n_outputs_max=1, recreate it with multi-output support
+        // for batch speculative verification (still far smaller than n_batch=512).
+        if (ctx->n_outputs_max_active < needed_outputs) {
+            const uint32_t new_out_max = std::max<uint32_t>(16u, needed_outputs);
+            struct llama_context_params cparams = llama_context_default_params();
+            cparams.n_ctx           = ctx->n_ctx;
+            cparams.n_batch         = std::max<uint32_t>(1u, ctx->n_batch_active);
+            cparams.n_ubatch        = std::max<uint32_t>(1u, ctx->n_ubatch_active);
+            cparams.n_seq_max       = 1;
+            cparams.kv_unified      = true;
+            cparams.type_k          = map_kv_type(ctx->loaded_model_params.kv_type_k);
+            cparams.type_v          = map_kv_type(ctx->loaded_model_params.kv_type_v);
+            cparams.n_threads       = std::max<int32_t>(1, ctx->n_threads_active);
+            cparams.n_threads_batch = std::max<int32_t>(1, ctx->n_threads_batch_active);
+            cparams.offload_kqv     = (ctx->loaded_model_params.offload_kqv != 0);
+            cparams.no_perf         = !ctx->loaded_model_params.enable_perf;
+            apply_flash_attn_mode_param(cparams, ctx->loaded_model_params.flash_attn_mode);
+            apply_n_outputs_max_param(cparams, new_out_max);
+
+            struct llama_context* new_lctx = llama_init_from_model(ctx->model, cparams);
+            if (!new_lctx) {
+                ctx->set_error("Failed to reallocate target context for speculative decoding outputs.");
+                return false;
+            }
+            detach_and_free_threadpools_locked(ctx);
+            llama_free(ctx->lctx);
+            ctx->lctx = new_lctx;
+            llama_set_abort_callback(ctx->lctx, internal_abort_cb, ctx);
+            ctx->n_outputs_max_active = new_out_max;
+            ctx->active_kv_tokens.clear();
+            ctx->n_past.store(0, std::memory_order_relaxed);
+            ctx->n_keep = 0;
+            ctx->kv_shifted = false;
+
+            const int32_t ml = llama_model_n_layer(ctx->model);
+            const bool is_full_gpu = (ctx->loaded_gpu_layers != 0 && ctx->backend_name != "CPU" &&
+                                      ml > 0 && (ctx->loaded_gpu_layers > ml || ctx->loaded_gpu_layers < 0));
+            attach_optimal_threadpools_locked(ctx, is_full_gpu);
+        }
+
+        // Determine draft GPU layers automatically if n_gpu_layers < 0
+        int32_t try_draft_ngl = n_gpu_layers;
+        const auto gpu_devs = enumerate_unique_gpu_devices(ctx->loaded_model_params.backend_pref);
+        if (try_draft_ngl < 0) {
+            uint64_t tv = 0, fv = 0;
+            query_effective_vram_budget(ctx->loaded_model_params, tv, fv);
+            const uint64_t est_draft_need = dmeta.total_weight_bytes + (256ULL * 1024ULL * 1024ULL);
+            try_draft_ngl = (!gpu_devs.empty() && fv > est_draft_need)
+                                ? (static_cast<int32_t>(dmeta.n_layer) + 1)
+                                : 0;
+        }
+
+        std::vector<ggml_backend_dev_t> dev_list;
+        if (try_draft_ngl != 0 && !gpu_devs.empty()) {
+            dev_list = gpu_devs;
+            dev_list.push_back(nullptr);
+        }
+
+        struct llama_model_params dmparams = llama_model_default_params();
+        dmparams.n_gpu_layers = try_draft_ngl;
+        dmparams.main_gpu     = ctx->loaded_model_params.main_gpu;
+        dmparams.split_mode   = static_cast<enum llama_split_mode>(ctx->loaded_model_params.split_mode);
+        apply_model_load_params(dmparams, ctx->loaded_model_params.use_mmap, false);
+        if constexpr (has_model_devices<struct llama_model_params>::value) {
+            if (!dev_list.empty()) {
+                dmparams.devices = dev_list.data();
+            }
+        }
+
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> dmodel(
+            llama_model_load_from_file(draft_path, dmparams), &llama_model_free);
+        if (!dmodel && try_draft_ngl != 0) {
+            dmparams.n_gpu_layers = 0;
+            dmodel.reset(llama_model_load_from_file(draft_path, dmparams));
+            try_draft_ngl = 0;
+        }
+        if (!dmodel) {
+            ctx->set_error("Failed to load draft GGUF model: " + std::string(draft_path));
+            return false;
+        }
+
+        const struct llama_vocab* tvocab = llama_model_get_vocab(ctx->model);
+        const struct llama_vocab* dvocab = llama_model_get_vocab(dmodel.get());
+        if (!tvocab || !dvocab || llama_vocab_n_tokens(tvocab) != llama_vocab_n_tokens(dvocab)) {
+            ctx->set_error("Draft model vocabulary is incompatible with target model.");
+            return false;
+        }
+
+        const uint32_t d_ctx_len = std::min<uint32_t>(
+            ctx->n_ctx,
+            (dmeta.n_ctx_train > 0) ? dmeta.n_ctx_train : ctx->n_ctx
+        );
+        struct llama_context_params dcparams = llama_context_default_params();
+        dcparams.n_ctx           = std::max<uint32_t>(256u, d_ctx_len);
+        dcparams.n_batch         = std::min<uint32_t>(dcparams.n_ctx, 512u);
+        dcparams.n_ubatch        = std::min<uint32_t>(dcparams.n_batch, 512u);
+        dcparams.n_seq_max       = 1;
+        dcparams.kv_unified      = true;
+        dcparams.type_k          = GGML_TYPE_F16;
+        dcparams.type_v          = GGML_TYPE_F16;
+        dcparams.n_threads       = std::max<int32_t>(1, pick_threads(try_draft_ngl > 0, false));
+        dcparams.n_threads_batch = std::max<int32_t>(1, pick_threads(try_draft_ngl > 0, true));
+        dcparams.offload_kqv     = (try_draft_ngl != 0);
+        dcparams.no_perf         = true;
+        apply_flash_attn_mode_param(dcparams, INFER_FLASH_ATTN_AUTO);
+        apply_n_outputs_max_param(dcparams, 1u);
+
+        std::unique_ptr<llama_context, decltype(&llama_free)> dlctx(
+            llama_init_from_model(dmodel.get(), dcparams), &llama_free);
+        if (!dlctx) {
+            ctx->set_error("Failed to initialize draft llama_context.");
+            return false;
+        }
+
+        UniqueSampler dsampler(llama_sampler_chain_init(llama_sampler_chain_default_params()), &llama_sampler_free);
+        struct llama_sampler* g = llama_sampler_init_greedy();
+        if (!dsampler || !g) {
+            if (g) llama_sampler_free(g);
+            ctx->set_error("Failed to allocate greedy draft sampler.");
+            return false;
+        }
+        llama_sampler_chain_add(dsampler.get(), g);
+
+        free_draft_resources_locked(ctx);
+        ctx->draft_model   = dmodel.release();
+        ctx->draft_lctx    = dlctx.release();
+        ctx->draft_sampler = dsampler.release();
+        ctx->draft_n_ctx   = llama_n_ctx_seq(ctx->draft_lctx);
+        ctx->n_draft_max   = draft_max;
+        (void)ensure_draft_batch(ctx, static_cast<int32_t>(llama_n_batch(ctx->draft_lctx)));
+        return true;
+    } catch (const std::exception& e) {
+        ctx->set_error(e.what());
+        return false;
+    } catch (...) {
+        ctx->set_error("Unknown exception in infer_load_draft_model.");
+        return false;
+    }
+}
+
+bool infer_unload_draft_model(infer_ctx* ctx) {
+    if (!ctx) return false;
+    GenAcquireGuard gen_guard(ctx);
+    if (!gen_guard.acquired) {
+        ctx->set_error("Cannot unload draft model while context is busy.");
+        return false;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(ctx->ctx_mutex);
+        free_draft_resources_locked(ctx);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool infer_set_speculative_params(infer_ctx* ctx, int32_t n_draft_max, float p_min) {
+    if (!ctx) return false;
+    GenAcquireGuard gen_guard(ctx);
+    if (!gen_guard.acquired) {
+        ctx->set_error("Cannot update speculative parameters while context is busy.");
+        return false;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(ctx->ctx_mutex);
+        if (n_draft_max > 0) {
+            ctx->n_draft_max = std::clamp<int32_t>(n_draft_max, 1, 15);
+        }
+        if (!std::isnan(p_min) && !std::isinf(p_min) && p_min >= 0.0f && p_min <= 1.0f) {
+            ctx->spec_p_min = p_min;
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 infer_ctx* infer_init_ex(char* err_buf, size_t err_buf_size) {
     auto write_err = [err_buf, err_buf_size](const char* msg) {
         if (err_buf && err_buf_size > 0 && msg) {
@@ -4572,12 +5095,19 @@ bool infer_load_model_ex(infer_ctx* ctx, const char* path, const infer_model_par
                 return false;
             }
 
-            // Prepare optional MoE CPU expert tensor buffer overrides
+            // Prepare optional CPU tensor buffer overrides (MoE routed experts + large N-gram/PLE embedding tables)
             std::vector<struct llama_model_tensor_buft_override> buft_overrides;
-            if (lp.moe_cpu_experts && meta_ref.n_expert > 1 && meta_ref.moe_expert_bytes > 0) {
+            const bool offload_ple_cpu = (meta_ref.per_layer_embd_bytes > 0) &&
+                                         (lp.moe_cpu_experts || lp.profile == INFER_PROFILE_MAX_MODEL_SIZE);
+            if ((lp.moe_cpu_experts && meta_ref.n_expert > 1 && meta_ref.moe_expert_bytes > 0) || offload_ple_cpu) {
                 ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
                 if (cpu_buft) {
-                    buft_overrides.push_back({ "blk\\.[0-9]+\\.ffn_(up|down|gate|gate_up)_exps\\..*", cpu_buft });
+                    if (lp.moe_cpu_experts && meta_ref.n_expert > 1 && meta_ref.moe_expert_bytes > 0) {
+                        buft_overrides.push_back({ "blk\\.[0-9]+\\.ffn_(up|down|gate|gate_up)_exps\\..*", cpu_buft });
+                    }
+                    if (offload_ple_cpu) {
+                        buft_overrides.push_back({ "per_layer_token_embd\\..*", cpu_buft });
+                    }
                     buft_overrides.push_back({ nullptr, nullptr });
                 }
             }
@@ -4689,6 +5219,31 @@ bool infer_load_model_ex(infer_ctx* ctx, const char* path, const infer_model_par
                 const uint32_t desired_ubatch = (lp.n_ubatch > 0) ? lp.n_ubatch : DEFAULT_UBATCH_CAP;
 
                 uint32_t candidate_ctx = safe_ctx;
+                const uint32_t target_outputs_max = ctx->draft_lctx
+                    ? static_cast<uint32_t>(std::max<int32_t>(16, ctx->n_draft_max + 2))
+                    : 1u;
+
+                // Compute safe MoE GPU LRU cache budget in spare free VRAM when experts are CPU-offloaded
+                size_t auto_moe_cache_bytes = 0;
+                if (has_gpu && lp.moe_cpu_experts && meta_ref.n_expert > 1 && meta_ref.moe_expert_bytes > 0) {
+                    uint64_t tv_now = 0, fv_now = 0;
+                    query_effective_vram_budget(lp, tv_now, fv_now);
+                    const uint64_t safety = std::max<uint64_t>(256ULL * 1024ULL * 1024ULL, tv_now / 12ULL);
+                    const uint64_t kv_est_tmp = static_cast<uint64_t>(candidate_ctx) *
+                        calc_kv_bytes_per_layer_token(meta_ref.n_head_kv, meta_ref.head_dim_k, meta_ref.head_dim_v, tk, tv) *
+                        static_cast<uint64_t>(std::max<int32_t>(1, model_layers));
+                    const uint64_t scratch_tmp = estimate_compute_scratch_bytes(
+                        meta_ref, candidate_ctx, std::min(candidate_ctx, desired_ubatch),
+                        resolved_fa_mode != INFER_FLASH_ATTN_DISABLED, single_output_logits);
+                    if (fv_now > safety + kv_est_tmp + scratch_tmp + (256ULL * 1024ULL * 1024ULL)) {
+                        const uint64_t spare = fv_now - safety - kv_est_tmp - scratch_tmp;
+                        const uint64_t capped = std::min<uint64_t>({ spare * 3ULL / 4ULL, meta_ref.moe_expert_bytes, 4ULL * 1024ULL * 1024ULL * 1024ULL });
+                        if (capped >= 128ULL * 1024ULL * 1024ULL) {
+                            auto_moe_cache_bytes = static_cast<size_t>(capped);
+                        }
+                    }
+                }
+
                 while (candidate_ctx >= 256) {
                     if (internal_abort_cb(ctx)) {
                         err_msg = "Model loading aborted.";
@@ -4707,13 +5262,22 @@ bool infer_load_model_ex(infer_ctx* ctx, const char* path, const infer_model_par
                     ctx_params.offload_kqv     = (lp.offload_kqv != 0);
                     ctx_params.no_perf         = !lp.enable_perf;
                     apply_flash_attn_mode_param(ctx_params, resolved_fa_mode);
-                    // Decoder-only models only read 1 output logit per decode; setting n_outputs_max=1
+                    // Decoder-only models only read 1 output logit per decode (or 16 when speculative draft is active);
                     // avoids reserving n_ubatch * n_vocab * 4 bytes (~311+ MiB on Qwen2.5!) in compute VRAM.
                     if (single_output_logits) {
-                        apply_n_outputs_max_param(ctx_params, 1u);
+                        apply_n_outputs_max_param(ctx_params, target_outputs_max);
+                    }
+                    if (auto_moe_cache_bytes > 0) {
+                        apply_moe_cache_size_param(ctx_params, auto_moe_cache_bytes);
                     }
 
                     out_lctx.reset(llama_init_from_model(out_model.get(), ctx_params));
+                    if (!out_lctx && auto_moe_cache_bytes > 0) {
+                        // Retry without MoE cache before shrinking context or layers
+                        auto_moe_cache_bytes = 0;
+                        apply_moe_cache_size_param(ctx_params, 0);
+                        out_lctx.reset(llama_init_from_model(out_model.get(), ctx_params));
+                    }
                     if (out_lctx) {
                         break;
                     }
@@ -4935,6 +5499,7 @@ bool infer_load_model_ex(infer_ctx* ctx, const char* path, const infer_model_par
         ctx->model_size_bytes       = model_bytes;
         ctx->kv_cache_bytes_est     = active_kv_bytes;
         ctx->backend_name           = active_backend;
+        ctx->n_outputs_max_active   = 1u;
         ctx->last_model_load_ms     = monotonic_ms() - t_load_start;
 
         // Pre-allocate reusable batch once at load time (zero per-turn allocation during inference)
@@ -5569,6 +6134,10 @@ bool infer_state_load(infer_ctx* ctx, const char* filepath) {
         ctx->kv_shifted = false;
         ctx->chat_history = std::move(restored_history);
         ctx->active_kv_tokens = std::move(restored_kv);
+        if (ctx->draft_lctx) {
+            llama_memory_clear(llama_get_memory(ctx->draft_lctx), false);
+        }
+        ctx->draft_kv_tokens.clear();
 
         // Restore n_keep for leading system/developer messages so future shifts preserve them
         ctx->n_keep = 0;

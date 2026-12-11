@@ -476,6 +476,33 @@ INFER_NODISCARD INFER_API bool infer_get_perf_metrics(infer_ctx* ctx, infer_perf
 INFER_NODISCARD INFER_API bool infer_set_threads(infer_ctx* ctx, int32_t n_threads, int32_t n_threads_batch);
 
 /**
+ * @brief Loads a smaller draft GGUF model on @p ctx for speculative decoding.
+ *        Dramatically accelerates hybrid CPU/GPU or large-model generation while preserving exact
+ *        target-model output distribution. Both models must share a compatible vocabulary.
+ * @param ctx          Context handle with an active target model already loaded.
+ * @param draft_path   UTF-8 path to the small draft `.gguf` model (e.g. 0.5B-1.5B).
+ * @param n_gpu_layers GPU layers for draft model (`-1` = auto GPU if spare VRAM permits, `0` = CPU).
+ * @param n_draft_max  Draft tokens per verification step (`<= 0` defaults to `5`, clamped `1..15`).
+ * @return `true` on success, `false` on error (e.g. incompatible vocabulary or OOM).
+ */
+INFER_NODISCARD INFER_API bool infer_load_draft_model(infer_ctx* ctx, const char* draft_path, int32_t n_gpu_layers, int32_t n_draft_max);
+
+/**
+ * @brief Unloads any active draft model on @p ctx and disables speculative decoding.
+ * @return `true` on success, `false` if @p ctx is null or busy.
+ */
+INFER_API bool infer_unload_draft_model(infer_ctx* ctx);
+
+/**
+ * @brief Tunes speculative decoding draft length and acceptance threshold on @p ctx.
+ * @param ctx         Context handle.
+ * @param n_draft_max Draft tokens per verification step (`1..15`, `<= 0` keeps current).
+ * @param p_min       Minimum draft probability threshold (`0.0f` = default).
+ * @return `true` on success.
+ */
+INFER_NODISCARD INFER_API bool infer_set_speculative_params(infer_ctx* ctx, int32_t n_draft_max, float p_min);
+
+/**
  * @brief Initializes the backend and allocates a new `infer_ctx`.
  * @return Newly allocated context handle, or `NULL` on failure.
  */
