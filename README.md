@@ -374,3 +374,9 @@ int main() {
     return 0;
 }
 ```
+
+---
+
+## Projects Made with `libinfer`
+
+* **[Home Translator](https://github.com/codeboxqc/Home-Translator)** — Open-source, free, 100% offline (no internet) local AI text translator powered by `libinfer`.
