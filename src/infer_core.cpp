@@ -1,6 +1,10 @@
 /* ========================================================================== */
 /* infer_core.cpp - Production Implementation (Auto GPU/CPU Scaling)          */
 /* ========================================================================== */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include "infer.h"
 
 #include <llama.h>
@@ -50,6 +54,7 @@
 #endif
 #if defined(__linux__)
 #include <dirent.h>
+#include <sched.h>
 #if defined(__aarch64__)
 #include <sys/auxv.h>
 #endif
@@ -69,18 +74,22 @@ constexpr uint32_t DEFAULT_UBATCH_CAP   = 512;
 constexpr uint32_t DEFAULT_FALLBACK_CTX = 4096;
 constexpr uint64_t MAX_STATE_FILE_SIZE  = 64ULL * 1024ULL * 1024ULL * 1024ULL; // 64 GiB bound
 
-std::mutex g_backend_mutex;
-int32_t    g_backend_ref_count  = 0;
-bool       g_backends_scanned   = false;
-int32_t    g_cached_env_threads = 0;
-uint32_t   g_cached_phys_cores  = 0;
-uint32_t   g_cached_perf_cores  = 0;
-
 struct CpuTopology {
-    uint32_t physical_cores  = 0;
-    uint32_t perf_cores      = 0;
-    uint32_t logical_threads = 0;
+    uint32_t             physical_cores  = 0;
+    uint32_t             perf_cores      = 0;
+    uint32_t             logical_threads = 0;
+    bool                 is_hybrid       = false;
+    std::vector<int32_t> perf_cpu_ids;        // OS logical CPU IDs of P/big physical cores
+    std::vector<int32_t> all_phys_cpu_ids;    // OS logical CPU IDs of all physical cores (big first)
+    std::vector<int32_t> all_allowed_cpu_ids; // All OS-allowed logical CPU IDs
 };
+
+std::mutex  g_backend_mutex;
+int32_t     g_backend_ref_count  = 0;
+bool        g_backends_scanned   = false;
+int32_t     g_cached_env_threads = 0;
+bool        g_cached_topo_valid  = false;
+CpuTopology g_cached_topo;
 
 // Exact v2.3.0 infer_model_params layout preserved for binary-compatible by-value return export
 struct infer_model_params_v230 {
@@ -199,42 +208,107 @@ CpuTopology detect_cpu_topology() {
     CpuTopology topo{};
     topo.logical_threads = std::thread::hardware_concurrency();
 #if defined(_WIN32)
+    DWORD_PTR proc_mask = 0;
+    DWORD_PTR sys_mask  = 0;
+    const bool have_proc_mask =
+        (GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) != 0 && proc_mask != 0);
+
     DWORD length = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &length);
     if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && length > 0) {
         std::vector<uint8_t> buffer(length);
         auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data());
         if (GetLogicalProcessorInformationEx(RelationProcessorCore, info, &length)) {
-            uint32_t total_cores = 0;
-            std::vector<BYTE> eff_classes;
+            struct WinCore {
+                int32_t cpu_id = -1;
+                BYTE    eff    = 0;
+            };
+            std::vector<WinCore> cores;
+            bool all_group0 = true;
             BYTE min_eff = 255;
             BYTE max_eff = 0;
             DWORD offset = 0;
             while (offset < length) {
                 auto* current = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data() + offset);
                 if (current->Relationship == RelationProcessorCore) {
-                    total_cores++;
-                    BYTE ec = current->Processor.EfficiencyClass;
-                    eff_classes.push_back(ec);
-                    if (ec < min_eff) min_eff = ec;
-                    if (ec > max_eff) max_eff = ec;
+                    int32_t primary_cpu = -1;
+                    bool    allowed_core = true;
+                    if (current->Processor.GroupCount > 0) {
+                        const WORD      grp  = current->Processor.GroupMask[0].Group;
+                        const KAFFINITY mask = current->Processor.GroupMask[0].Mask;
+                        if (grp != 0) {
+                            all_group0 = false;
+                        } else {
+                            const uint64_t eff_mask = have_proc_mask
+                                                          ? (static_cast<uint64_t>(mask) & static_cast<uint64_t>(proc_mask))
+                                                          : static_cast<uint64_t>(mask);
+                            if (have_proc_mask && eff_mask == 0) {
+                                allowed_core = false;
+                            } else {
+                                for (int bit = 0; bit < 64; ++bit) {
+                                    if (eff_mask & (1ULL << bit)) {
+                                        primary_cpu = static_cast<int32_t>(bit);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (allowed_core) {
+                        const BYTE ec = current->Processor.EfficiencyClass;
+                        cores.push_back({ primary_cpu, ec });
+                        if (ec < min_eff) min_eff = ec;
+                        if (ec > max_eff) max_eff = ec;
+                    }
                 }
                 if (current->Size == 0) break;
                 offset += current->Size;
             }
-            if (total_cores > 0) {
-                topo.physical_cores = total_cores;
-                topo.perf_cores     = total_cores;
-                // On heterogeneous CPUs (Intel 12th-15th gen P+E cores and Windows ARM64 big.LITTLE),
-                // higher EfficiencyClass identifies performance cores; exclude slow E/LITTLE cores
-                // for single-token decode barrier syncs while keeping all physical cores for batch prefill.
-                if (min_eff < max_eff) {
-                    uint32_t perf = 0;
-                    for (BYTE ec : eff_classes) {
-                        if (ec > min_eff) perf++;
+            if (!cores.empty()) {
+                topo.physical_cores = static_cast<uint32_t>(cores.size());
+                topo.perf_cores     = topo.physical_cores;
+
+                // Sort performance cores (higher EfficiencyClass) first, ascending CPU ID within tier
+                std::sort(cores.begin(), cores.end(), [](const WinCore& a, const WinCore& b) {
+                    if (a.eff != b.eff) return a.eff > b.eff;
+                    return a.cpu_id < b.cpu_id;
+                });
+
+                if (all_group0) {
+                    for (const auto& c : cores) {
+                        if (c.cpu_id >= 0 && c.cpu_id < 64 && c.cpu_id < GGML_MAX_N_THREADS) {
+                            topo.all_phys_cpu_ids.push_back(c.cpu_id);
+                        }
                     }
-                    if (perf >= 2) {
+                    if (have_proc_mask) {
+                        for (int bit = 0; bit < 64 && bit < GGML_MAX_N_THREADS; ++bit) {
+                            if (static_cast<uint64_t>(proc_mask) & (1ULL << bit)) {
+                                topo.all_allowed_cpu_ids.push_back(static_cast<int32_t>(bit));
+                            }
+                        }
+                    }
+                }
+
+                // Heterogeneous CPUs (Intel 12th-15th gen P+E cores and Windows ARM64 big.LITTLE):
+                // dynamically detect ANY big-core count (2, 4, 6, 7, 8, ...) strictly above min_eff.
+                if (min_eff < max_eff) {
+                    std::vector<int32_t> perf_ids;
+                    uint32_t perf = 0;
+                    for (const auto& c : cores) {
+                        if (c.eff > min_eff) {
+                            perf++;
+                            if (all_group0 && c.cpu_id >= 0 && c.cpu_id < 64 && c.cpu_id < GGML_MAX_N_THREADS) {
+                                perf_ids.push_back(c.cpu_id);
+                            }
+                        }
+                    }
+                    if (perf >= 2 && perf < topo.physical_cores) {
                         topo.perf_cores = perf;
+                        if (all_group0 && perf_ids.size() == perf) {
+                            std::sort(perf_ids.begin(), perf_ids.end());
+                            topo.perf_cpu_ids = std::move(perf_ids);
+                            topo.is_hybrid    = true;
+                        }
                     }
                 }
                 if (topo.logical_threads == 0) topo.logical_threads = topo.physical_cores;
@@ -250,8 +324,10 @@ CpuTopology detect_cpu_topology() {
         topo.perf_cores     = static_cast<uint32_t>(phys);
         int32_t pcores = 0;
         size_t psz = sizeof(pcores);
-        if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &psz, nullptr, 0) == 0 && pcores >= 2) {
+        if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &psz, nullptr, 0) == 0 &&
+            pcores >= 2 && static_cast<uint32_t>(pcores) < topo.physical_cores) {
             topo.perf_cores = static_cast<uint32_t>(pcores);
+            topo.is_hybrid  = true;
         }
         int32_t logical = 0;
         size_t lsz = sizeof(logical);
@@ -279,11 +355,18 @@ CpuTopology detect_cpu_topology() {
         return ok;
     };
 
+    // Respect existing OS/container/taskset CPU affinity mask so we never pin outside allowed cores
+    cpu_set_t allowed_set;
+    CPU_ZERO(&allowed_set);
+    const bool have_allowed = (::sched_getaffinity(0, sizeof(allowed_set), &allowed_set) == 0);
+
     DIR* dir = ::opendir("/sys/devices/system/cpu");
     if (dir) {
         struct CoreInfo {
-            int      cpu_id = 0;
-            uint64_t score  = 0;
+            int32_t  core_key = 0;
+            int32_t  cpu_id   = 0;
+            uint64_t capacity = 0;
+            uint64_t max_freq = 0;
         };
         std::vector<CoreInfo> phys_cores;
 
@@ -293,8 +376,9 @@ CpuTopology detect_cpu_topology() {
             const char* num_str = ent->d_name + 3;
             if (*num_str < '0' || *num_str > '9') continue;
             char* endp = nullptr;
-            long cpu_id = std::strtol(num_str, &endp, 10);
-            if (!endp || *endp != '\0' || cpu_id < 0) continue;
+            long cpu_id_l = std::strtol(num_str, &endp, 10);
+            if (!endp || *endp != '\0' || cpu_id_l < 0 || cpu_id_l > INT32_MAX) continue;
+            const int32_t cpu_id = static_cast<int32_t>(cpu_id_l);
 
             const std::string base = std::string("/sys/devices/system/cpu/") + ent->d_name;
 
@@ -306,7 +390,15 @@ CpuTopology detect_cpu_topology() {
                 if (!is_online) continue;
             }
 
-            int first_sibling = static_cast<int>(cpu_id);
+            if (have_allowed && cpu_id < CPU_SETSIZE && !CPU_ISSET(cpu_id, &allowed_set)) {
+                continue;
+            }
+
+            if (cpu_id < GGML_MAX_N_THREADS) {
+                topo.all_allowed_cpu_ids.push_back(cpu_id);
+            }
+
+            int32_t core_key = cpu_id;
             FILE* sib_fp = std::fopen((base + "/topology/core_cpus_list").c_str(), "r");
             if (!sib_fp) {
                 sib_fp = std::fopen((base + "/topology/thread_siblings_list").c_str(), "r");
@@ -316,45 +408,109 @@ CpuTopology detect_cpu_topology() {
                 if (std::fgets(sbuf, sizeof(sbuf), sib_fp)) {
                     char* sendp = nullptr;
                     long first_id = std::strtol(sbuf, &sendp, 10);
-                    if (sendp != sbuf && first_id >= 0) {
-                        first_sibling = static_cast<int>(first_id);
+                    if (sendp != sbuf && first_id >= 0 && first_id <= INT32_MAX) {
+                        core_key = static_cast<int32_t>(first_id);
                     }
                 }
                 std::fclose(sib_fp);
             }
-            if (first_sibling != static_cast<int>(cpu_id)) continue;
 
-            uint64_t score = 0;
-            if (!read_uint_file(base + "/cpu_capacity", score)) {
-                read_uint_file(base + "/cpufreq/cpuinfo_max_freq", score);
+            uint64_t cap  = 0;
+            uint64_t freq = 0;
+            read_uint_file(base + "/cpu_capacity", cap);
+            read_uint_file(base + "/cpufreq/cpuinfo_max_freq", freq);
+
+            // Keep one primary allowed logical CPU per physical core (works even if sibling 0 is masked off)
+            bool merged = false;
+            for (auto& existing : phys_cores) {
+                if (existing.core_key == core_key) {
+                    if (cpu_id < existing.cpu_id) {
+                        existing.cpu_id = cpu_id;
+                    }
+                    if (cap > existing.capacity) existing.capacity = cap;
+                    if (freq > existing.max_freq) existing.max_freq = freq;
+                    merged = true;
+                    break;
+                }
             }
-            phys_cores.push_back({ static_cast<int>(cpu_id), score });
+            if (!merged) {
+                phys_cores.push_back({ core_key, cpu_id, cap, freq });
+            }
         }
         ::closedir(dir);
+
+        std::sort(topo.all_allowed_cpu_ids.begin(), topo.all_allowed_cpu_ids.end());
 
         if (!phys_cores.empty()) {
             topo.physical_cores = static_cast<uint32_t>(phys_cores.size());
             topo.perf_cores     = topo.physical_cores;
 
-            // Detect hybrid performance vs efficiency cores on both ARM64 big.LITTLE and x86_64 P+E CPUs
-            uint64_t min_score = UINT64_MAX;
-            uint64_t max_score = 0;
-            size_t scored_count = 0;
+            // Evaluate ARM64 cpu_capacity first (IPC * clock), falling back to cpuinfo_max_freq
+            // (covers x86_64 hybrid P+E and vendor ARM kernels without DT capacity-dmips-mhz).
+            uint64_t min_cap = UINT64_MAX, max_cap = 0;
+            uint64_t min_freq = UINT64_MAX, max_freq = 0;
+            size_t cap_count = 0, freq_count = 0;
             for (const auto& c : phys_cores) {
-                if (c.score > 0) {
-                    scored_count++;
-                    if (c.score < min_score) min_score = c.score;
-                    if (c.score > max_score) max_score = c.score;
+                if (c.capacity > 0) {
+                    cap_count++;
+                    if (c.capacity < min_cap) min_cap = c.capacity;
+                    if (c.capacity > max_cap) max_cap = c.capacity;
+                }
+                if (c.max_freq > 0) {
+                    freq_count++;
+                    if (c.max_freq < min_freq) min_freq = c.max_freq;
+                    if (c.max_freq > max_freq) max_freq = c.max_freq;
                 }
             }
-            if (scored_count == phys_cores.size() && max_score > 0 && min_score * 4 < max_score * 3) {
-                const uint64_t threshold = (max_score * 3) / 4;
-                uint32_t perf = 0;
+
+            const bool use_cap  = (cap_count == phys_cores.size() && max_cap > 0);
+            const bool use_freq = (!use_cap && freq_count == phys_cores.size() && max_freq > 0);
+
+            // Order physical cores fastest-first (ascending CPU ID within equal performance tier)
+            std::sort(phys_cores.begin(), phys_cores.end(), [&](const CoreInfo& a, const CoreInfo& b) {
+                const uint64_t sa = use_cap ? a.capacity : (use_freq ? a.max_freq : 0);
+                const uint64_t sb = use_cap ? b.capacity : (use_freq ? b.max_freq : 0);
+                if (sa != sb) return sa > sb;
+                return a.cpu_id < b.cpu_id;
+            });
+
+            for (const auto& c : phys_cores) {
+                if (c.cpu_id >= 0 && c.cpu_id < GGML_MAX_N_THREADS) {
+                    topo.all_phys_cpu_ids.push_back(c.cpu_id);
+                }
+            }
+
+            // Dynamically classify performance/big cores across ANY topology:
+            //   - 4+4 (RK3588 Orange Pi 5/5 Max)          -> 4 big cores
+            //   - 8+4 (CIX P1 Orange Pi 6)                -> 8 big cores
+            //   - 1+5+2 / 6P+8E / 6+2                     -> 6 big cores
+            //   - 1+6+1 / 3+4+1 / 7P+E                    -> 7 big cores
+            //   - 1+3+4 (Snapdragon/Exynos tri-cluster)   -> 4 big cores
+            //   - Homogeneous / all-big (RPi5, Dimensity) -> is_hybrid = false (all cores used)
+            std::vector<int32_t> perf_ids;
+            if (use_cap && min_cap * 100ULL < max_cap * 85ULL) {
+                const uint64_t threshold = (max_cap * 65ULL) / 100ULL;
                 for (const auto& c : phys_cores) {
-                    if (c.score >= threshold) perf++;
+                    if (c.capacity >= threshold && c.cpu_id >= 0 && c.cpu_id < GGML_MAX_N_THREADS) {
+                        perf_ids.push_back(c.cpu_id);
+                    }
                 }
-                if (perf >= 2) topo.perf_cores = perf;
+            } else if (use_freq && min_freq * 100ULL < max_freq * 85ULL) {
+                const uint64_t threshold = min_freq + (max_freq - min_freq) / 3ULL;
+                for (const auto& c : phys_cores) {
+                    if (c.max_freq > threshold && c.cpu_id >= 0 && c.cpu_id < GGML_MAX_N_THREADS) {
+                        perf_ids.push_back(c.cpu_id);
+                    }
+                }
             }
+
+            if (perf_ids.size() >= 2 && perf_ids.size() < phys_cores.size()) {
+                std::sort(perf_ids.begin(), perf_ids.end());
+                topo.perf_cores   = static_cast<uint32_t>(perf_ids.size());
+                topo.perf_cpu_ids = std::move(perf_ids);
+                topo.is_hybrid    = true;
+            }
+
             if (topo.logical_threads == 0) topo.logical_threads = topo.physical_cores;
             return topo;
         }
@@ -393,6 +549,22 @@ CpuTopology detect_cpu_topology() {
 #endif
     topo.perf_cores = topo.physical_cores;
     if (topo.logical_threads == 0) topo.logical_threads = topo.physical_cores;
+    return topo;
+}
+
+CpuTopology get_cached_cpu_topology() {
+    {
+        std::lock_guard<std::mutex> lock(g_backend_mutex);
+        if (g_cached_topo_valid) {
+            return g_cached_topo;
+        }
+    }
+    CpuTopology topo = detect_cpu_topology();
+    {
+        std::lock_guard<std::mutex> lock(g_backend_mutex);
+        g_cached_topo       = topo;
+        g_cached_topo_valid = true;
+    }
     return topo;
 }
 
@@ -779,9 +951,8 @@ bool ref_llama_backend(std::string& err_out) {
         } else {
             g_cached_env_threads = 0;
         }
-        const CpuTopology topo = detect_cpu_topology();
-        g_cached_phys_cores = topo.physical_cores;
-        g_cached_perf_cores = topo.perf_cores;
+        g_cached_topo       = detect_cpu_topology();
+        g_cached_topo_valid = true;
 
         if (!g_backends_scanned) {
             std::string dir;
@@ -1577,6 +1748,12 @@ struct infer_ctx {
     struct llama_batch    reusable_batch{};
     int32_t               reusable_batch_cap = 0;
 
+    // Optional big-core pinned CPU threadpools (attached on hybrid big.LITTLE / P+E CPUs)
+    ggml_threadpool_t        threadpool              = nullptr;
+    ggml_threadpool_t        threadpool_batch        = nullptr;
+    void (*threadpool_free_fn)(struct ggml_threadpool*)  = nullptr;
+    void (*threadpool_pause_fn)(struct ggml_threadpool*) = nullptr;
+
     infer_sampler_params     sampler_params{};
     infer_model_params       loaded_model_params{};
     std::string              loaded_model_path;
@@ -1841,9 +2018,7 @@ int32_t pick_threads(bool full_gpu_offload, bool batch_phase) {
     if (g_cached_env_threads > 0) {
         return g_cached_env_threads;
     }
-    const CpuTopology topo = (g_cached_phys_cores > 0 && g_cached_perf_cores > 0)
-        ? CpuTopology{ g_cached_phys_cores, g_cached_perf_cores, 0 }
-        : detect_cpu_topology();
+    const CpuTopology topo = get_cached_cpu_topology();
     const uint32_t phys = (topo.physical_cores > 0) ? topo.physical_cores : 4u;
     const uint32_t perf = (topo.perf_cores > 0) ? topo.perf_cores : phys;
     if (full_gpu_offload && !batch_phase) {
@@ -1852,6 +2027,153 @@ int32_t pick_threads(bool full_gpu_offload, bool batch_phase) {
     }
     // Prefill is compute-bound (use all physical cores); decode is barrier/bandwidth-bound (use P-cores)
     return static_cast<int32_t>(batch_phase ? phys : perf);
+}
+
+void pause_threadpools_locked(infer_ctx* ctx) {
+    if (!ctx || !ctx->threadpool_pause_fn) return;
+    if (ctx->threadpool) {
+        ctx->threadpool_pause_fn(ctx->threadpool);
+    }
+    if (ctx->threadpool_batch && ctx->threadpool_batch != ctx->threadpool) {
+        ctx->threadpool_pause_fn(ctx->threadpool_batch);
+    }
+}
+
+void detach_and_free_threadpools_locked(infer_ctx* ctx) {
+    if (!ctx) return;
+    if (ctx->lctx && (ctx->threadpool || ctx->threadpool_batch)) {
+        llama_detach_threadpool(ctx->lctx);
+    }
+    if (ctx->threadpool_free_fn) {
+        if (ctx->threadpool_batch && ctx->threadpool_batch != ctx->threadpool) {
+            ctx->threadpool_free_fn(ctx->threadpool_batch);
+        }
+        if (ctx->threadpool) {
+            ctx->threadpool_free_fn(ctx->threadpool);
+        }
+    }
+    ctx->threadpool          = nullptr;
+    ctx->threadpool_batch    = nullptr;
+    ctx->threadpool_free_fn  = nullptr;
+    ctx->threadpool_pause_fn = nullptr;
+}
+
+struct ThreadpoolPauseGuard {
+    infer_ctx* ctx = nullptr;
+    ~ThreadpoolPauseGuard() {
+        pause_threadpools_locked(ctx);
+    }
+};
+
+// Automatically attaches P-core / big-core pinned ggml_threadpool(s) on hybrid big.LITTLE / P+E CPUs
+// (e.g., 4+4 RK3588, 8+4 CIX P1, 6-big / 7-big multi-cluster ARM SoCs, Intel 12th-15th gen P+E).
+// Leaves homogeneous CPUs and macOS completely untouched (zero overhead / zero regression).
+// Override with INFER_CPU_PIN=0 to disable, or INFER_CPU_PIN=1 to pin physical cores explicitly.
+void attach_optimal_threadpools_locked(infer_ctx* ctx, bool full_gpu_offload) {
+    detach_and_free_threadpools_locked(ctx);
+    if (!ctx || !ctx->lctx) return;
+
+#if defined(__APPLE__)
+    (void)full_gpu_offload;
+    return; // Apple platforms do not support pthread_setaffinity_np; macOS QoS schedules P-cores natively
+#else
+    const char* pin_env = std::getenv("INFER_CPU_PIN");
+    const bool force_off = pin_env && (std::strcmp(pin_env, "0") == 0 ||
+                                       std::strcmp(pin_env, "off") == 0 ||
+                                       std::strcmp(pin_env, "false") == 0);
+    const bool force_on  = pin_env && (std::strcmp(pin_env, "1") == 0 ||
+                                       std::strcmp(pin_env, "on") == 0 ||
+                                       std::strcmp(pin_env, "true") == 0);
+    if (force_off || full_gpu_offload) return;
+
+    const CpuTopology topo = get_cached_cpu_topology();
+    const std::vector<int32_t>& target_big_ids =
+        topo.is_hybrid ? topo.perf_cpu_ids : (force_on ? topo.all_phys_cpu_ids : topo.perf_cpu_ids);
+    if ((!topo.is_hybrid && !force_on) || target_big_ids.size() < 2) {
+        return; // Homogeneous CPU or single-tier cpuset -> preserve exact default llama.cpp behavior
+    }
+
+    const int32_t tg = std::max<int32_t>(1, ctx->n_threads_active);
+    const int32_t tb = std::max<int32_t>(1, ctx->n_threads_batch_active);
+    const bool pin_gen   = (tg <= static_cast<int32_t>(target_big_ids.size()));
+    const bool pin_batch = (tb <= static_cast<int32_t>(target_big_ids.size()));
+    if (!pin_gen && !pin_batch) {
+        return; // Caller explicitly requested more threads than big cores for both phases
+    }
+
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!cpu_dev) return;
+    ggml_backend_reg_t cpu_reg = ggml_backend_dev_backend_reg(cpu_dev);
+    if (!cpu_reg) return;
+
+    using tp_new_t   = struct ggml_threadpool* (*)(struct ggml_threadpool_params*);
+    using tp_free_t  = void (*)(struct ggml_threadpool*);
+    using tp_pause_t = void (*)(struct ggml_threadpool*);
+
+    auto* new_fn   = reinterpret_cast<tp_new_t>(ggml_backend_reg_get_proc_address(cpu_reg, "ggml_threadpool_new"));
+    auto* free_fn  = reinterpret_cast<tp_free_t>(ggml_backend_reg_get_proc_address(cpu_reg, "ggml_threadpool_free"));
+    auto* pause_fn = reinterpret_cast<tp_pause_t>(ggml_backend_reg_get_proc_address(cpu_reg, "ggml_threadpool_pause"));
+    if (!new_fn || !free_fn) return;
+
+    auto fill_mask = [](struct ggml_threadpool_params& p, const std::vector<int32_t>& ids) {
+        std::memset(p.cpumask, 0, sizeof(p.cpumask));
+        for (int32_t id : ids) {
+#if defined(_WIN32)
+            if (id >= 0 && id < 64 && id < GGML_MAX_N_THREADS) {
+                p.cpumask[id] = true;
+            }
+#else
+            if (id >= 0 && id < GGML_MAX_N_THREADS) {
+                p.cpumask[id] = true;
+            }
+#endif
+        }
+    };
+
+    const auto& wide_gen_ids =
+        (static_cast<size_t>(tg) <= topo.all_phys_cpu_ids.size() && !topo.all_phys_cpu_ids.empty())
+            ? topo.all_phys_cpu_ids
+            : topo.all_allowed_cpu_ids;
+    const auto& wide_batch_ids =
+        (static_cast<size_t>(tb) <= topo.all_phys_cpu_ids.size() && !topo.all_phys_cpu_ids.empty())
+            ? topo.all_phys_cpu_ids
+            : topo.all_allowed_cpu_ids;
+
+    struct ggml_threadpool_params tpp{};
+    ggml_threadpool_params_init(&tpp, tg);
+    tpp.strict_cpu = false;
+    tpp.paused     = true;
+    fill_mask(tpp, pin_gen ? target_big_ids : wide_gen_ids);
+
+    struct ggml_threadpool_params tpp_batch{};
+    ggml_threadpool_params_init(&tpp_batch, tb);
+    tpp_batch.strict_cpu = false;
+    tpp_batch.paused     = true;
+    fill_mask(tpp_batch, pin_batch ? target_big_ids : wide_batch_ids);
+
+    ggml_threadpool_t tp       = nullptr;
+    ggml_threadpool_t tp_batch = nullptr;
+
+    if (ggml_threadpool_params_match(&tpp, &tpp_batch)) {
+        tp = new_fn(&tpp);
+        if (!tp) return;
+        tp_batch = tp;
+    } else {
+        tp_batch = new_fn(&tpp_batch);
+        if (!tp_batch) return;
+        tp = new_fn(&tpp);
+        if (!tp) {
+            free_fn(tp_batch);
+            return;
+        }
+    }
+
+    llama_attach_threadpool(ctx->lctx, tp, tp_batch);
+    ctx->threadpool          = tp;
+    ctx->threadpool_batch    = tp_batch;
+    ctx->threadpool_free_fn  = free_fn;
+    ctx->threadpool_pause_fn = pause_fn;
+#endif
 }
 
 enum ggml_type map_kv_type(int32_t kv_type) {
@@ -2951,6 +3273,7 @@ bool validate_chat_messages(infer_ctx* ctx, const infer_chat_msg* msgs, size_t n
 }
 
 void free_model_resources_locked(infer_ctx* ctx) {
+    detach_and_free_threadpools_locked(ctx);
     if (ctx->reusable_batch_cap > 0) {
         llama_batch_free(ctx->reusable_batch);
         ctx->reusable_batch     = llama_batch{};
@@ -3000,6 +3323,7 @@ bool execute_decode(
     std::string* out_generated_text = nullptr
 ) {
     if (out_generated_text) out_generated_text->clear();
+    ThreadpoolPauseGuard tp_pause_guard{ctx};
 
     const double t_call_start = monotonic_ms();
     ctx->last_prompt_eval_ms  = 0.0;
@@ -3995,11 +4319,13 @@ bool infer_set_threads(infer_ctx* ctx, int32_t n_threads, int32_t n_threads_batc
 
         const int32_t tg = (n_threads > 0) ? std::min<int32_t>(n_threads, 256) : pick_threads(full_gpu, false);
         const int32_t tb = (n_threads_batch > 0) ? std::min<int32_t>(n_threads_batch, 256) : pick_threads(full_gpu, true);
+        detach_and_free_threadpools_locked(ctx);
         llama_set_n_threads(ctx->lctx, tg, tb);
         ctx->n_threads_active       = tg;
         ctx->n_threads_batch_active = tb;
         ctx->loaded_model_params.n_threads       = tg;
         ctx->loaded_model_params.n_threads_batch = tb;
+        attach_optimal_threadpools_locked(ctx, full_gpu);
         return true;
     } catch (const std::exception& e) {
         ctx->set_error(e.what());
@@ -4563,6 +4889,9 @@ bool infer_load_model_ex(infer_ctx* ctx, const char* path, const infer_model_par
                         ctx->kv_cache_bytes_est     = r_kv;
                         ctx->backend_name           = r_be;
                         ctx->custom_chat_template   = backup_chat_tmpl;
+                        const int32_t r_ml = llama_model_n_layer(ctx->model);
+                        const bool r_full_gpu = (r_ngl != 0 && r_be != "CPU" && r_ml > 0 && (r_ngl > r_ml || r_ngl < 0));
+                        attach_optimal_threadpools_locked(ctx, r_full_gpu);
                     }
                 }
             }
@@ -4610,6 +4939,14 @@ bool infer_load_model_ex(infer_ctx* ctx, const char* path, const infer_model_par
 
         // Pre-allocate reusable batch once at load time (zero per-turn allocation during inference)
         (void)ensure_reusable_batch(ctx, static_cast<int32_t>(std::max<uint32_t>(1u, active_batch)));
+
+        // Attach big-core pinned CPU threadpool(s) on hybrid big.LITTLE / P+E CPUs
+        {
+            const int32_t ml = llama_model_n_layer(ctx->model);
+            const bool is_full_gpu = (actual_gpu_layers != 0 && active_backend != "CPU" && ml > 0 &&
+                                      (actual_gpu_layers > ml || actual_gpu_layers < 0));
+            attach_optimal_threadpools_locked(ctx, is_full_gpu);
+        }
 
         if (mparams.chat_template) {
             ctx->custom_chat_template = mparams.chat_template;
@@ -5293,6 +5630,7 @@ bool infer_get_embeddings_ex(infer_ctx* ctx, const char* text, float* out_vec, s
 
     try {
         std::lock_guard<std::mutex> lock(ctx->ctx_mutex);
+        ThreadpoolPauseGuard tp_pause_guard{ctx};
         if (!ctx->model || !ctx->lctx) {
             ctx->set_error("Model and context must be active to generate embeddings.");
             return false;

@@ -9,7 +9,7 @@
 | **Orange Pi 5 / 5B / 5 Plus / 5 Max / 5 Ultra** | Rockchip RK3588 / RK3588S | 4x Cortex-A76 + 4x Cortex-A55 | **4** (A76 big cores) | Arm Mali-G610 | 1.5B–3B (4GB/8GB), 7B–8B (16GB) |
 | **Orange Pi 6 / 6 Plus** | CIX P1 (CD8180) | 8x Cortex-A720 + 4x Cortex-A520 | **8** (A720 big cores) | Arm Immortalis-G720 MC10 | 7B–14B (16GB/24GB+) |
 
-> **Why big-core auto-detection matters:** On asymmetric big.LITTLE ARM64 SoCs (RK3588 and CIX P1), scheduling `ggml` threads across both big and LITTLE cores causes the slower A55/A520 cores to stall synchronization barriers. `libinfer` inspects `/sys/devices/system/cpu/cpu*/cpu_capacity` to automatically pick the performance cores (4 on Orange Pi 5, 8 on Orange Pi 6). You can always override this with `INFER_N_THREADS=<N>`.
+> **Why big-core auto-detection & pinning matters:** On asymmetric big.LITTLE ARM64 SoCs (RK3588, CIX P1, and 6/7/8+ big-core multi-cluster SoCs), scheduling `ggml` decode threads across slow LITTLE cores causes barrier stalls. `libinfer` inspects `/sys/devices/system/cpu/cpu*/cpu_capacity` and `cpufreq/cpuinfo_max_freq` (respecting `sched_getaffinity` / `taskset`), dynamically selects all performance/big cores (4 on Orange Pi 5/5 Max, 8 on Orange Pi 6, or 6/7+ on other big.LITTLE boards), and automatically attaches a big-core-pinned `ggml_threadpool` for decode while using all physical cores for prompt prefill. You can override thread count with `INFER_N_THREADS=<N>` or disable pinning with `INFER_CPU_PIN=0`.
 
 ---
 
