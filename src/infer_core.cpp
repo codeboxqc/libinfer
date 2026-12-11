@@ -5,12 +5,15 @@
 
 #include <llama.h>
 #include <ggml-backend.h>
+#include <gguf.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +34,10 @@
 #define NOMINMAX
 #include <windows.h>
 #include <io.h>
+#include <psapi.h>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#endif
 #else
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -43,21 +50,140 @@
 #endif
 #if defined(__linux__)
 #include <dirent.h>
+#if defined(__aarch64__)
+#include <sys/auxv.h>
 #endif
+#endif
+#endif
+#if (defined(__x86_64__) || defined(__i386__)) && !defined(_MSC_VER)
+#include <cpuid.h>
 #endif
 
 namespace {
 
 constexpr uint32_t STATE_MAGIC          = 0x494E4655; // "INFU"
-constexpr uint32_t STATE_VERSION        = 3;          // Version 3 header with full-file CRC & history
-constexpr uint32_t DEFAULT_BATCH_CAP    = 512;
+constexpr uint32_t STATE_VERSION_V3     = 3;          // Legacy v3 full-context state
+constexpr uint32_t STATE_VERSION        = 4;          // Version 4 compact seq-0 state with CRC & history
+constexpr uint32_t DEFAULT_BATCH_CAP    = 2048;
+constexpr uint32_t DEFAULT_UBATCH_CAP   = 512;
 constexpr uint32_t DEFAULT_FALLBACK_CTX = 4096;
 constexpr uint64_t MAX_STATE_FILE_SIZE  = 64ULL * 1024ULL * 1024ULL * 1024ULL; // 64 GiB bound
 
 std::mutex g_backend_mutex;
 int32_t    g_backend_ref_count  = 0;
+bool       g_backends_scanned   = false;
 int32_t    g_cached_env_threads = 0;
 uint32_t   g_cached_phys_cores  = 0;
+uint32_t   g_cached_perf_cores  = 0;
+
+struct CpuTopology {
+    uint32_t physical_cores  = 0;
+    uint32_t perf_cores      = 0;
+    uint32_t logical_threads = 0;
+};
+
+// Exact v2.3.0 infer_model_params layout preserved for binary-compatible by-value return export
+struct infer_model_params_v230 {
+    uint32_t    struct_size;
+    uint32_t    requested_ctx;
+    int32_t     n_gpu_layers;
+    bool        use_mmap;
+    bool        use_mlock;
+    bool        flash_attn;
+    int32_t     kv_type_k;
+    int32_t     kv_type_v;
+    bool        allow_ctx_reduction;
+    const char* chat_template;
+    float       tensor_split[128];
+    int32_t     main_gpu;
+    int32_t     split_mode;
+};
+
+static_assert(offsetof(infer_model_params, flash_attn_mode) == sizeof(infer_model_params_v230),
+              "infer_model_params v2.3.0 prefix layout mismatch!");
+
+infer_model_params make_default_model_params() {
+    infer_model_params p{};
+    p.struct_size               = sizeof(infer_model_params);
+    p.requested_ctx             = 0;
+    p.n_gpu_layers              = -1;
+    p.use_mmap                  = true;
+    p.use_mlock                 = false;
+    p.flash_attn                = false;
+    p.kv_type_k                 = INFER_KV_TYPE_DEFAULT;
+    p.kv_type_v                 = INFER_KV_TYPE_DEFAULT;
+    p.allow_ctx_reduction       = false;
+    p.chat_template             = nullptr;
+    std::memset(p.tensor_split, 0, sizeof(p.tensor_split));
+    p.main_gpu                  = 0;
+    p.split_mode                = 1;
+    /* v2.4.0 extensions */
+    p.flash_attn_mode           = INFER_FLASH_ATTN_AUTO;
+    p.n_batch                   = 0;
+    p.n_ubatch                  = 0;
+    p.n_threads                 = 0;
+    p.n_threads_batch           = 0;
+    p.offload_kqv               = -1;
+    p.profile                   = INFER_PROFILE_DEFAULT;
+    p.backend_pref              = INFER_BACKEND_AUTO;
+    p.strict_gpu                = false;
+    p.moe_cpu_experts           = false;
+    p.enable_perf               = false;
+    p.allow_gpu_layer_reduction = true;
+    return p;
+}
+
+double monotonic_ms() {
+    using clock = std::chrono::steady_clock;
+    static const auto t0 = clock::now();
+    return std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+}
+
+void copy_cstr_trunc(char* dst, size_t dst_size, const char* src) {
+    if (!dst || dst_size == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t len = std::min(dst_size - 1, std::strlen(src));
+    std::memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+uint64_t query_process_rss_bytes() {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS pmc{};
+    pmc.cb = sizeof(pmc);
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+        return static_cast<uint64_t>(pmc.WorkingSetSize);
+    }
+    return 0;
+#elif defined(__APPLE__)
+    mach_task_basic_info_data_t info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                  reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
+        return static_cast<uint64_t>(info.resident_size);
+    }
+    return 0;
+#elif defined(__linux__)
+    FILE* f = std::fopen("/proc/self/statm", "r");
+    if (f) {
+        unsigned long long size_pages = 0, rss_pages = 0;
+        bool ok = (std::fscanf(f, "%llu %llu", &size_pages, &rss_pages) == 2);
+        std::fclose(f);
+        if (ok) {
+            long page_sz = ::sysconf(_SC_PAGESIZE);
+            if (page_sz > 0) {
+                return static_cast<uint64_t>(rss_pages) * static_cast<uint64_t>(page_sz);
+            }
+        }
+    }
+    return 0;
+#else
+    return 0;
+#endif
+}
 
 infer_log_cb g_user_log_cb   = nullptr;
 void*        g_user_log_data = nullptr;
@@ -69,7 +195,9 @@ HANDLE g_instance_mutex = NULL;
 int g_instance_fd = -1;
 #endif
 
-uint32_t detect_physical_cores() {
+CpuTopology detect_cpu_topology() {
+    CpuTopology topo{};
+    topo.logical_threads = std::thread::hardware_concurrency();
 #if defined(_WIN32)
     DWORD length = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &length);
@@ -78,49 +206,62 @@ uint32_t detect_physical_cores() {
         auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data());
         if (GetLogicalProcessorInformationEx(RelationProcessorCore, info, &length)) {
             uint32_t total_cores = 0;
-#if defined(_M_ARM64) || defined(__aarch64__)
             std::vector<BYTE> eff_classes;
             BYTE min_eff = 255;
             BYTE max_eff = 0;
-#endif
             DWORD offset = 0;
             while (offset < length) {
                 auto* current = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data() + offset);
                 if (current->Relationship == RelationProcessorCore) {
                     total_cores++;
-#if defined(_M_ARM64) || defined(__aarch64__)
                     BYTE ec = current->Processor.EfficiencyClass;
                     eff_classes.push_back(ec);
                     if (ec < min_eff) min_eff = ec;
                     if (ec > max_eff) max_eff = ec;
-#endif
                 }
                 if (current->Size == 0) break;
                 offset += current->Size;
             }
-#if defined(_M_ARM64) || defined(__aarch64__)
-            // On heterogeneous big.LITTLE Windows ARM64 SoCs (e.g. SQ3, Orange Pi 6 WoA),
-            // exclude the lowest efficiency cluster so slow LITTLE cores don't stall barrier syncs.
-            if (total_cores > 0 && min_eff < max_eff) {
-                uint32_t perf_cores = 0;
-                for (BYTE ec : eff_classes) {
-                    if (ec > min_eff) perf_cores++;
+            if (total_cores > 0) {
+                topo.physical_cores = total_cores;
+                topo.perf_cores     = total_cores;
+                // On heterogeneous CPUs (Intel 12th-15th gen P+E cores and Windows ARM64 big.LITTLE),
+                // higher EfficiencyClass identifies performance cores; exclude slow E/LITTLE cores
+                // for single-token decode barrier syncs while keeping all physical cores for batch prefill.
+                if (min_eff < max_eff) {
+                    uint32_t perf = 0;
+                    for (BYTE ec : eff_classes) {
+                        if (ec > min_eff) perf++;
+                    }
+                    if (perf >= 2) {
+                        topo.perf_cores = perf;
+                    }
                 }
-                if (perf_cores > 0) return perf_cores;
+                if (topo.logical_threads == 0) topo.logical_threads = topo.physical_cores;
+                return topo;
             }
-#endif
-            if (total_cores > 0) return total_cores;
         }
     }
 #elif defined(__APPLE__)
     int32_t phys = 0;
     size_t sz = sizeof(phys);
     if (sysctlbyname("hw.physicalcpu", &phys, &sz, nullptr, 0) == 0 && phys > 0) {
-        return static_cast<uint32_t>(phys);
+        topo.physical_cores = static_cast<uint32_t>(phys);
+        topo.perf_cores     = static_cast<uint32_t>(phys);
+        int32_t pcores = 0;
+        size_t psz = sizeof(pcores);
+        if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &psz, nullptr, 0) == 0 && pcores >= 2) {
+            topo.perf_cores = static_cast<uint32_t>(pcores);
+        }
+        int32_t logical = 0;
+        size_t lsz = sizeof(logical);
+        if (sysctlbyname("hw.logicalcpu", &logical, &lsz, nullptr, 0) == 0 && logical > 0) {
+            topo.logical_threads = static_cast<uint32_t>(logical);
+        }
+        if (topo.logical_threads == 0) topo.logical_threads = topo.physical_cores;
+        return topo;
     }
 #elif defined(__linux__)
-    // Enumerate online physical cores via sysfs topology (works on both x86_64 and ARM64 SBCs
-    // such as Orange Pi 5 RK3588 and Orange Pi 6 CIX P1, where /proc/cpuinfo has no "cpu cores").
     auto read_uint_file = [](const std::string& path, uint64_t& out) -> bool {
         FILE* fp = std::fopen(path.c_str(), "r");
         if (!fp) return false;
@@ -142,7 +283,7 @@ uint32_t detect_physical_cores() {
     if (dir) {
         struct CoreInfo {
             int      cpu_id = 0;
-            uint64_t score  = 0; // cpu_capacity (preferred) or cpuinfo_max_freq
+            uint64_t score  = 0;
         };
         std::vector<CoreInfo> phys_cores;
 
@@ -157,7 +298,6 @@ uint32_t detect_physical_cores() {
 
             const std::string base = std::string("/sys/devices/system/cpu/") + ent->d_name;
 
-            // Skip offline CPUs (cpu0 typically has no online file and is always online)
             FILE* online_fp = std::fopen((base + "/online").c_str(), "r");
             if (online_fp) {
                 char obuf[16] = {};
@@ -166,7 +306,6 @@ uint32_t detect_physical_cores() {
                 if (!is_online) continue;
             }
 
-            // Deduplicate SMT siblings: keep only the lowest-numbered logical CPU in each core
             int first_sibling = static_cast<int>(cpu_id);
             FILE* sib_fp = std::fopen((base + "/topology/core_cpus_list").c_str(), "r");
             if (!sib_fp) {
@@ -194,10 +333,10 @@ uint32_t detect_physical_cores() {
         ::closedir(dir);
 
         if (!phys_cores.empty()) {
-#if defined(__aarch64__) || defined(__arm__)
-            // On heterogeneous ARM64 big.LITTLE SoCs (e.g. Orange Pi 5: 4x A76 + 4x A55;
-            // Orange Pi 6: 8x A720 + 4x A520), select the performance cores so slow LITTLE
-            // cores do not stall ggml thread synchronization barriers.
+            topo.physical_cores = static_cast<uint32_t>(phys_cores.size());
+            topo.perf_cores     = topo.physical_cores;
+
+            // Detect hybrid performance vs efficiency cores on both ARM64 big.LITTLE and x86_64 P+E CPUs
             uint64_t min_score = UINT64_MAX;
             uint64_t max_score = 0;
             size_t scored_count = 0;
@@ -210,14 +349,14 @@ uint32_t detect_physical_cores() {
             }
             if (scored_count == phys_cores.size() && max_score > 0 && min_score * 4 < max_score * 3) {
                 const uint64_t threshold = (max_score * 3) / 4;
-                uint32_t perf_cores = 0;
+                uint32_t perf = 0;
                 for (const auto& c : phys_cores) {
-                    if (c.score >= threshold) perf_cores++;
+                    if (c.score >= threshold) perf++;
                 }
-                if (perf_cores > 0) return perf_cores;
+                if (perf >= 2) topo.perf_cores = perf;
             }
-#endif
-            return static_cast<uint32_t>(phys_cores.size());
+            if (topo.logical_threads == 0) topo.logical_threads = topo.physical_cores;
+            return topo;
         }
     }
 
@@ -238,28 +377,185 @@ uint32_t detect_physical_cores() {
             }
         }
         std::fclose(f);
-        if (cpu_cores > 0) return cpu_cores;
+        if (cpu_cores > 0) {
+            topo.physical_cores = cpu_cores;
+            topo.perf_cores     = cpu_cores;
+            if (topo.logical_threads == 0) topo.logical_threads = cpu_cores;
+            return topo;
+        }
     }
 #endif
-    uint32_t hc = std::thread::hardware_concurrency();
+    uint32_t hc = topo.logical_threads;
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(__arm__)
-    // ARM64 consumer/SBC CPUs do not use 2-way SMT; avoid halving core count.
-    if (hc > 0) return hc;
+    topo.physical_cores = (hc > 0) ? hc : 4;
 #else
-    if (hc > 1) return hc / 2;
+    topo.physical_cores = (hc > 1) ? (hc / 2) : 4;
 #endif
-    return 4;
+    topo.perf_cores = topo.physical_cores;
+    if (topo.logical_threads == 0) topo.logical_threads = topo.physical_cores;
+    return topo;
 }
 
-uint64_t query_system_free_ram() {
+uint32_t detect_physical_cores() {
+    return detect_cpu_topology().physical_cores;
+}
+
+void detect_cpu_brand_and_isa(std::string& brand_out, uint32_t& isa_flags_out, std::string& isa_str_out) {
+    brand_out.clear();
+    isa_flags_out = INFER_CPU_ISA_NONE;
+    isa_str_out.clear();
+
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+    auto run_cpuid = [](uint32_t leaf, uint32_t subleaf, uint32_t regs[4]) {
+#if defined(_MSC_VER)
+        int r[4] = {};
+        __cpuidex(r, static_cast<int>(leaf), static_cast<int>(subleaf));
+        for (int i = 0; i < 4; ++i) regs[i] = static_cast<uint32_t>(r[i]);
+#else
+        __cpuid_count(leaf, subleaf, regs[0], regs[1], regs[2], regs[3]);
+#endif
+    };
+
+    uint32_t regs[4] = {};
+    run_cpuid(0x80000000u, 0, regs);
+    if (regs[0] >= 0x80000004u) {
+        char brand[64] = {};
+        for (uint32_t i = 0; i < 3; ++i) {
+            run_cpuid(0x80000002u + i, 0, regs);
+            std::memcpy(brand + i * 16, regs, 16);
+        }
+        brand[48] = '\0';
+        const char* p = brand;
+        while (*p == ' ' || *p == '\t') ++p;
+        brand_out = p;
+        while (!brand_out.empty() && (brand_out.back() == ' ' || brand_out.back() == '\t')) {
+            brand_out.pop_back();
+        }
+    }
+
+    run_cpuid(0, 0, regs);
+    uint32_t max_leaf = regs[0];
+    if (max_leaf >= 1) {
+        run_cpuid(1, 0, regs);
+        const uint32_t ecx1 = regs[2];
+        if (ecx1 & (1u << 20)) isa_flags_out |= INFER_CPU_ISA_SSE42;
+        const bool osxsave = (ecx1 & (1u << 27)) != 0;
+        uint64_t xcr0 = 0;
+        if (osxsave) {
+#if defined(_MSC_VER)
+            xcr0 = _xgetbv(0);
+#else
+            uint32_t lo = 0, hi = 0;
+            // Raw xgetbv opcode (0f 01 d0) so GCC/Clang assembles cleanly even without -mxsave
+            __asm__ volatile(".byte 0x0f, 0x01, 0xd0" : "=a"(lo), "=d"(hi) : "c"(0));
+            xcr0 = (static_cast<uint64_t>(hi) << 32) | lo;
+#endif
+        }
+        const bool ymm_ok = ((xcr0 & 0x6u) == 0x6u);
+        const bool zmm_ok = ymm_ok && ((xcr0 & 0xE0u) == 0xE0u);
+        if (ymm_ok && (ecx1 & (1u << 28))) isa_flags_out |= INFER_CPU_ISA_AVX;
+        if (ymm_ok && (ecx1 & (1u << 12))) isa_flags_out |= INFER_CPU_ISA_FMA;
+        if (ymm_ok && (ecx1 & (1u << 29))) isa_flags_out |= INFER_CPU_ISA_F16C;
+
+        if (max_leaf >= 7) {
+            run_cpuid(7, 0, regs);
+            const uint32_t ebx7 = regs[1];
+            if (ymm_ok && (ebx7 & (1u << 5)))  isa_flags_out |= INFER_CPU_ISA_AVX2;
+            if (zmm_ok && (ebx7 & (1u << 16))) isa_flags_out |= INFER_CPU_ISA_AVX512;
+
+            run_cpuid(7, 1, regs);
+            const uint32_t eax71 = regs[0];
+            if (ymm_ok && (eax71 & (1u << 4))) isa_flags_out |= INFER_CPU_ISA_AVX_VNNI;
+        }
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    isa_flags_out |= INFER_CPU_ISA_NEON;
+#if defined(__APPLE__)
+    char brand[128] = {};
+    size_t bsz = sizeof(brand);
+    if (sysctlbyname("machdep.cpu.brand_string", brand, &bsz, nullptr, 0) == 0 && brand[0]) {
+        brand_out = brand;
+    } else {
+        brand_out = "Apple Silicon ARM64";
+    }
+    auto check_sysctl_flag = [](const char* name) -> bool {
+        int32_t v = 0;
+        size_t sz = sizeof(v);
+        return sysctlbyname(name, &v, &sz, nullptr, 0) == 0 && v != 0;
+    };
+    if (check_sysctl_flag("hw.optional.arm.FEAT_DotProd")) isa_flags_out |= INFER_CPU_ISA_ARM_DOTPROD;
+    if (check_sysctl_flag("hw.optional.arm.FEAT_I8MM"))    isa_flags_out |= INFER_CPU_ISA_ARM_I8MM;
+    if (check_sysctl_flag("hw.optional.arm.FEAT_SME"))     isa_flags_out |= INFER_CPU_ISA_ARM_SME;
+#elif defined(__linux__)
+    FILE* dtf = std::fopen("/proc/device-tree/model", "rb");
+    if (dtf) {
+        char mbuf[128] = {};
+        size_t n = std::fread(mbuf, 1, sizeof(mbuf) - 1, dtf);
+        std::fclose(dtf);
+        while (n > 0 && (mbuf[n - 1] == '\0' || mbuf[n - 1] == '\n' || mbuf[n - 1] == '\r')) --n;
+        mbuf[n] = '\0';
+        if (n > 0) brand_out = mbuf;
+    }
+    if (brand_out.empty()) brand_out = "Linux ARM64";
+    unsigned long hwcap = ::getauxval(AT_HWCAP);
+    if (hwcap & (1UL << 20))  isa_flags_out |= INFER_CPU_ISA_ARM_DOTPROD; // HWCAP_ASIMDDP
+    if (hwcap & (1UL << 22))  isa_flags_out |= INFER_CPU_ISA_ARM_SVE;     // HWCAP_SVE
+#ifdef AT_HWCAP2
+    unsigned long hwcap2 = ::getauxval(AT_HWCAP2);
+    if (hwcap2 & (1UL << 13)) isa_flags_out |= INFER_CPU_ISA_ARM_I8MM;    // HWCAP2_I8MM
+    if (hwcap2 & (1UL << 23)) isa_flags_out |= INFER_CPU_ISA_ARM_SME;     // HWCAP2_SME
+#endif
+#elif defined(_WIN32)
+    brand_out = "Windows ARM64";
+#ifdef PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE
+    if (IsProcessorFeaturePresent(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE)) {
+        isa_flags_out |= INFER_CPU_ISA_ARM_DOTPROD;
+    }
+#endif
+#endif
+#endif
+
+    if (brand_out.empty()) {
+        brand_out = "Unknown CPU";
+    }
+
+    auto append_flag = [&](uint32_t bit, const char* name) {
+        if (isa_flags_out & bit) {
+            if (!isa_str_out.empty()) isa_str_out.push_back(' ');
+            isa_str_out += name;
+        }
+    };
+    append_flag(INFER_CPU_ISA_SSE42,       "SSE4.2");
+    append_flag(INFER_CPU_ISA_AVX,         "AVX");
+    append_flag(INFER_CPU_ISA_AVX2,        "AVX2");
+    append_flag(INFER_CPU_ISA_FMA,         "FMA");
+    append_flag(INFER_CPU_ISA_F16C,        "F16C");
+    append_flag(INFER_CPU_ISA_AVX_VNNI,    "AVX-VNNI");
+    append_flag(INFER_CPU_ISA_AVX512,      "AVX-512");
+    append_flag(INFER_CPU_ISA_NEON,        "NEON");
+    append_flag(INFER_CPU_ISA_ARM_DOTPROD, "DOTPROD");
+    append_flag(INFER_CPU_ISA_ARM_I8MM,    "I8MM");
+    append_flag(INFER_CPU_ISA_ARM_SVE,     "SVE");
+    append_flag(INFER_CPU_ISA_ARM_SME,     "SME");
+    if (isa_str_out.empty()) isa_str_out = "Generic";
+}
+
+void query_system_ram(uint64_t& total_out, uint64_t& avail_out) {
+    total_out = 0;
+    avail_out = 0;
 #if defined(_WIN32)
     MEMORYSTATUSEX status{};
     status.dwLength = sizeof(status);
     if (GlobalMemoryStatusEx(&status)) {
-        return static_cast<uint64_t>(status.ullAvailPhys);
+        total_out = static_cast<uint64_t>(status.ullTotalPhys);
+        avail_out = static_cast<uint64_t>(status.ullAvailPhys);
     }
-    return 0;
 #elif defined(__APPLE__)
+    uint64_t memsize = 0;
+    size_t sz = sizeof(memsize);
+    if (sysctlbyname("hw.memsize", &memsize, &sz, nullptr, 0) == 0) {
+        total_out = memsize;
+    }
     mach_port_t host_port = mach_host_self();
     vm_size_t page_size = 4096;
     host_page_size(host_port, &page_size);
@@ -267,49 +563,54 @@ uint64_t query_system_free_ram() {
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
     if (host_statistics64(host_port, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm_stat), &count) == KERN_SUCCESS) {
         uint64_t free_pages = static_cast<uint64_t>(vm_stat.free_count) + static_cast<uint64_t>(vm_stat.inactive_count);
-        return free_pages * static_cast<uint64_t>(page_size);
+        avail_out = free_pages * static_cast<uint64_t>(page_size);
     }
-    return 0;
 #elif defined(__linux__)
-    // Prefer MemAvailable from /proc/meminfo over sysconf(_SC_AVPHYS_PAGES), which only
-    // reports MemFree and ignores reclaimable Linux page cache (critical on 4-16 GiB SBCs).
     FILE* f = std::fopen("/proc/meminfo", "r");
     if (f) {
         char line[256];
-        uint64_t avail_kb = 0;
+        uint64_t total_kb = 0, avail_kb = 0;
         while (std::fgets(line, sizeof(line), f)) {
-            if (std::strncmp(line, "MemAvailable:", 13) == 0) {
+            if (std::strncmp(line, "MemTotal:", 9) == 0) {
+                char* endp = nullptr;
+                unsigned long long v = std::strtoull(line + 9, &endp, 10);
+                if (endp != line + 9 && v > 0) total_kb = static_cast<uint64_t>(v);
+            } else if (std::strncmp(line, "MemAvailable:", 13) == 0) {
                 char* endp = nullptr;
                 unsigned long long v = std::strtoull(line + 13, &endp, 10);
-                if (endp != line + 13 && v > 0) {
-                    avail_kb = static_cast<uint64_t>(v);
-                }
-                break;
+                if (endp != line + 13 && v > 0) avail_kb = static_cast<uint64_t>(v);
             }
+            if (total_kb > 0 && avail_kb > 0) break;
         }
         std::fclose(f);
-        if (avail_kb > 0) {
-            return avail_kb * 1024ULL;
-        }
+        total_out = total_kb * 1024ULL;
+        avail_out = avail_kb * 1024ULL;
     }
-#if defined(_SC_AVPHYS_PAGES) && defined(_SC_PAGESIZE)
-    long pages = ::sysconf(_SC_AVPHYS_PAGES);
-    long page_sz = ::sysconf(_SC_PAGESIZE);
-    if (pages > 0 && page_sz > 0) {
-        return static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_sz);
+#if defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
+    if (total_out == 0) {
+        long pages = ::sysconf(_SC_PHYS_PAGES);
+        long page_sz = ::sysconf(_SC_PAGESIZE);
+        if (pages > 0 && page_sz > 0) total_out = static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_sz);
     }
 #endif
-    return 0;
+#if defined(_SC_AVPHYS_PAGES) && defined(_SC_PAGESIZE)
+    if (avail_out == 0) {
+        long pages = ::sysconf(_SC_AVPHYS_PAGES);
+        long page_sz = ::sysconf(_SC_PAGESIZE);
+        if (pages > 0 && page_sz > 0) avail_out = static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_sz);
+    }
+#endif
 #elif defined(_SC_AVPHYS_PAGES) && defined(_SC_PAGESIZE)
     long pages = ::sysconf(_SC_AVPHYS_PAGES);
     long page_sz = ::sysconf(_SC_PAGESIZE);
-    if (pages > 0 && page_sz > 0) {
-        return static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_sz);
-    }
-    return 0;
-#else
-    return 0;
+    if (pages > 0 && page_sz > 0) avail_out = static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_sz);
 #endif
+}
+
+uint64_t query_system_free_ram() {
+    uint64_t total = 0, avail = 0;
+    query_system_ram(total, avail);
+    return avail;
 }
 
 bool get_module_dir_utf8(std::string& out) {
@@ -370,18 +671,29 @@ void add_to_dll_path(const std::string& path, bool set_primary_dll_dir) {
         std::vector<wchar_t> wbuf(static_cast<size_t>(wlen));
         MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wbuf.data(), wlen);
 
-        // 1. Prepend directory to process PATH environment variable (UTF-16 safe)
+        // 1. Prepend directory to process PATH only if not already present (prevents duplicate bloat)
+        std::wstring entry(wbuf.data(), static_cast<size_t>(wlen - 1));
         DWORD req = GetEnvironmentVariableW(L"PATH", nullptr, 0);
-        std::wstring new_path(wbuf.data(), static_cast<size_t>(wlen - 1));
+        bool already_present = false;
+        std::wstring orig_str;
         if (req > 0) {
             std::vector<wchar_t> orig_path(static_cast<size_t>(req));
             DWORD got = GetEnvironmentVariableW(L"PATH", orig_path.data(), req);
             if (got > 0 && got < req) {
-                new_path.push_back(L';');
-                new_path.append(orig_path.data(), static_cast<size_t>(got));
+                orig_str.assign(orig_path.data(), static_cast<size_t>(got));
+                if (orig_str.find(entry) != std::wstring::npos) {
+                    already_present = true;
+                }
             }
         }
-        SetEnvironmentVariableW(L"PATH", new_path.c_str());
+        if (!already_present) {
+            std::wstring new_path = entry;
+            if (!orig_str.empty()) {
+                new_path.push_back(L';');
+                new_path.append(orig_str);
+            }
+            SetEnvironmentVariableW(L"PATH", new_path.c_str());
+        }
 
         // 2. SetDllDirectoryW replaces the previous value on each call, so only set it
         //    when requested for the primary directory.
@@ -394,6 +706,26 @@ void add_to_dll_path(const std::string& path, bool set_primary_dll_dir) {
 #endif
 
     ggml_backend_load_all_from_path(path.c_str());
+}
+
+bool has_registered_gpu_backend_prefix(const char* prefix) {
+    const size_t n = ggml_backend_dev_count();
+    const size_t plen = prefix ? std::strlen(prefix) : 0;
+    for (size_t i = 0; i < n; ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (!dev) continue;
+        auto dtype = ggml_backend_dev_type(dev);
+        if (dtype != GGML_BACKEND_DEVICE_TYPE_GPU && dtype != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            continue;
+        }
+        if (!prefix || plen == 0) return true;
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        const char* rname = reg ? ggml_backend_reg_name(reg) : ggml_backend_dev_name(dev);
+        if (rname && std::strncmp(rname, prefix, plen) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool ref_llama_backend(std::string& err_out) {
@@ -447,40 +779,58 @@ bool ref_llama_backend(std::string& err_out) {
         } else {
             g_cached_env_threads = 0;
         }
-        g_cached_phys_cores = detect_physical_cores();
+        const CpuTopology topo = detect_cpu_topology();
+        g_cached_phys_cores = topo.physical_cores;
+        g_cached_perf_cores = topo.perf_cores;
 
-        std::string dir;
-        if (!get_module_dir_utf8(dir)) {
+        if (!g_backends_scanned) {
+            std::string dir;
+            if (!get_module_dir_utf8(dir)) {
 #if defined(_WIN32)
-            if (g_instance_mutex) {
-                CloseHandle(g_instance_mutex);
-                g_instance_mutex = NULL;
-            }
+                if (g_instance_mutex) {
+                    CloseHandle(g_instance_mutex);
+                    g_instance_mutex = NULL;
+                }
 #else
-            if (g_instance_fd >= 0) {
-                ::close(g_instance_fd);
-                g_instance_fd = -1;
-            }
+                if (g_instance_fd >= 0) {
+                    ::close(g_instance_fd);
+                    g_instance_fd = -1;
+                }
 #endif
-            err_out = "Failed to resolve module directory for backend initialization.";
-            return false;
-        }
-
-        // 1. Scan root executable/module directory
-        add_to_dll_path(dir, true);
-
-        // 2. Scan existing subdirectories (cuda/, vulkan/, opencl/)
-        static const char* const subdirs[] = {
-            "/cuda",
-            "/vulkan",
-            "/opencl"
-        };
-
-        for (const char* sub : subdirs) {
-            std::string subpath = dir + sub;
-            if (directory_exists_utf8(subpath)) {
-                add_to_dll_path(subpath, false);
+                err_out = "Failed to resolve module directory for backend initialization.";
+                return false;
             }
+
+            // 1. Scan root executable/module directory (CPU variants, Metal on macOS, or sibling plugins)
+            add_to_dll_path(dir, true);
+
+            const char* load_all_env = std::getenv("INFER_LOAD_ALL_BACKENDS");
+            const bool load_all = (load_all_env && std::strcmp(load_all_env, "1") == 0);
+
+            // 2. Prioritize CUDA first so NVIDIA GPUs never incur redundant Vulkan init or lose priority
+            const std::string cuda_sub = dir + "/cuda";
+            if (directory_exists_utf8(cuda_sub)) {
+                add_to_dll_path(cuda_sub, false);
+            }
+
+            const bool have_cuda = has_registered_gpu_backend_prefix("CUDA");
+
+            // 3. Load Vulkan if no CUDA GPU is active (or when multi-backend loading is requested)
+            const std::string vulkan_sub = dir + "/vulkan";
+            if ((load_all || !have_cuda) && directory_exists_utf8(vulkan_sub)) {
+                add_to_dll_path(vulkan_sub, false);
+            }
+
+            const bool have_gpu = have_cuda || has_registered_gpu_backend_prefix("Vulkan") ||
+                                  has_registered_gpu_backend_prefix("Metal");
+
+            // 4. Load OpenCL only if no higher-priority GPU backend registered (or load_all)
+            const std::string opencl_sub = dir + "/opencl";
+            if ((load_all || !have_gpu) && directory_exists_utf8(opencl_sub)) {
+                add_to_dll_path(opencl_sub, false);
+            }
+
+            g_backends_scanned = true;
         }
 
         llama_backend_init();
@@ -908,14 +1258,18 @@ std::string neutralize_special_fast(const char* in, const SpecialTokenLookup& lo
         out.append(s.data() + last, pos - last + 1);
         const char c = s[pos];
         const size_t rem = s.size() - pos;
-        const size_t max_check = std::min(rem, lookup.max_len);
-        const char expected_close = (c == '<') ? '>' : ']';
-        for (size_t len = lookup.min_len; len <= max_check; ++len) {
-            if (s[pos + len - 1] == expected_close) {
-                if (lookup.contains(s.substr(pos, len))) {
+        if (rem >= lookup.min_len) {
+            const size_t max_check = std::min(rem, lookup.max_len);
+            const char expected_close = (c == '<') ? '>' : ']';
+            // Jump directly between matching close delimiters inside [min_len..max_check]
+            const std::string_view window = s.substr(pos, max_check);
+            size_t close_idx = window.find(expected_close, lookup.min_len - 1);
+            while (close_idx != std::string_view::npos) {
+                if (lookup.contains(window.substr(0, close_idx + 1))) {
                     out.append(ZWSP.data(), ZWSP.size());
                     break;
                 }
+                close_idx = window.find(expected_close, close_idx + 1);
             }
         }
         last = pos + 1;
@@ -1016,21 +1370,56 @@ public:
                 max_stop_len_ = w.size();
             }
         }
-        buffer_.reserve(256);
-        emit_buf_.reserve(256);
+        if (max_stop_len_ > 0) {
+            buffer_.reserve(256);
+            emit_buf_.reserve(256);
+        }
     }
 
+    // piece MUST be NUL-terminated at piece[len] for zero-copy fast path
     bool append_and_flush(const char* piece, size_t len) {
         if (user_aborted_) return false;
+        if (len == 0) return true;
+
+        // Zero-copy fast path: no stop sequences and no partial UTF-8 bytes pending
+        if (max_stop_len_ == 0 && buffer_.empty()) {
+            const size_t valid = find_valid_utf8_end(std::string_view(piece, len));
+            if (valid == len) {
+                flushed_ += len;
+                if (!callback_(piece, len, user_data_)) {
+                    user_aborted_ = true;
+                    return false;
+                }
+                return true;
+            }
+            if (valid > 0) {
+                emit_buf_.assign(piece, valid);
+                buffer_.assign(piece + valid, len - valid);
+                flushed_ += valid;
+                if (!callback_(emit_buf_.c_str(), valid, user_data_)) {
+                    user_aborted_ = true;
+                    return false;
+                }
+                return true;
+            }
+            buffer_.append(piece, len);
+            return true;
+        }
+
+        const size_t old_len = buffer_.size();
         buffer_.append(piece, len);
 
         size_t earliest_pos = std::string::npos;
-        for (const auto& stop : stop_words_) {
-            if (stop.empty()) continue;
-            size_t pos = buffer_.find(stop);
-            if (pos != std::string::npos) {
-                if (earliest_pos == std::string::npos || pos < earliest_pos) {
-                    earliest_pos = pos;
+        if (max_stop_len_ > 0) {
+            for (const auto& stop : stop_words_) {
+                if (stop.empty()) continue;
+                // Only scan starting where a match could possibly overlap the newly appended bytes
+                const size_t scan_start = (old_len >= stop.size() - 1) ? (old_len - (stop.size() - 1)) : 0;
+                const size_t pos = buffer_.find(stop, scan_start);
+                if (pos != std::string::npos) {
+                    if (earliest_pos == std::string::npos || pos < earliest_pos) {
+                        earliest_pos = pos;
+                    }
                 }
             }
         }
@@ -1168,6 +1557,14 @@ struct OwnedMsg {
     std::string content;
 };
 
+struct AsyncChatTask {
+    std::vector<OwnedMsg> msgs;
+    int32_t               max_tokens = 0;
+    infer_stream_cb       v1_cb      = nullptr;
+    infer_stream_cb_v2    v2_cb      = nullptr;
+    void*                 user_data  = nullptr;
+};
+
 } // anonymous namespace
 
 struct infer_ctx {
@@ -1176,10 +1573,33 @@ struct infer_ctx {
     struct llama_sampler* sampler      = nullptr;
     struct llama_sampler* penalty_smpl = nullptr;
 
+    // Reusable decode batch to eliminate per-turn malloc/free churn
+    struct llama_batch    reusable_batch{};
+    int32_t               reusable_batch_cap = 0;
+
     infer_sampler_params     sampler_params{};
     infer_model_params       loaded_model_params{};
     std::string              loaded_model_path;
-    int32_t                  loaded_gpu_layers = 0;
+    int32_t                  loaded_gpu_layers       = 0;
+    uint32_t                 n_batch_active          = 0;
+    uint32_t                 n_ubatch_active         = 0;
+    int32_t                  n_threads_active        = 0;
+    int32_t                  n_threads_batch_active  = 0;
+    bool                     flash_attn_active       = false;
+    uint64_t                 model_size_bytes        = 0;
+    uint64_t                 kv_cache_bytes_est      = 0;
+    std::string              backend_name            = "CPU";
+    bool                     kv_shifted              = false;
+
+    // Telemetry from last load & generation
+    double                   last_model_load_ms      = 0.0;
+    double                   last_prompt_eval_ms     = 0.0;
+    double                   last_eval_ms            = 0.0;
+    double                   last_ttft_ms            = 0.0;
+    double                   last_total_gen_ms       = 0.0;
+    uint32_t                 last_prompt_tokens      = 0;
+    uint32_t                 last_eval_tokens        = 0;
+
     std::string              grammar_gbnf;
     std::string              custom_chat_template;
     std::vector<std::string> stop_words;
@@ -1200,8 +1620,15 @@ struct infer_ctx {
 
     mutable std::mutex      gen_mutex;
     std::condition_variable cv_generating;
+
+    // Persistent background worker for async generation (avoids thread churn per call)
     std::thread             async_worker;
     mutable std::mutex      worker_mutex;
+    std::condition_variable worker_cv;
+    bool                    worker_has_task = false;
+    bool                    worker_stop     = false;
+    AsyncChatTask           worker_task;
+
     mutable std::mutex      ctx_mutex;
 
     mutable std::mutex err_mutex;
@@ -1228,6 +1655,7 @@ void invalidate_kv(infer_ctx* ctx) {
     ctx->active_kv_tokens.clear();
     ctx->n_past.store(0, std::memory_order_relaxed);
     ctx->n_keep = 0;
+    ctx->kv_shifted = false;
 }
 
 bool safe_kv_seq_rm(infer_ctx* ctx, int seq_id, int p0, int p1) {
@@ -1307,15 +1735,48 @@ bool internal_load_progress_cb(float progress, void* data) {
              ctx->shutting_down.load(std::memory_order_relaxed));
 }
 
+int backend_priority_rank(const char* reg_name) {
+    if (!reg_name) return 0;
+    if (std::strncmp(reg_name, "CUDA", 4) == 0)   return 50;
+    if (std::strncmp(reg_name, "Metal", 5) == 0)  return 45;
+    if (std::strncmp(reg_name, "HIP", 3) == 0)    return 40;
+    if (std::strncmp(reg_name, "ROCm", 4) == 0)   return 40;
+    if (std::strncmp(reg_name, "SYCL", 4) == 0)   return 35;
+    if (std::strncmp(reg_name, "Vulkan", 6) == 0) return 30;
+    if (std::strncmp(reg_name, "OpenCL", 6) == 0) return 20;
+    return 10;
+}
+
+const char* dev_backend_name(ggml_backend_dev_t dev) {
+    if (!dev) return "CPU";
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    const char* rname = reg ? ggml_backend_reg_name(reg) : nullptr;
+    if (rname && *rname) return rname;
+    const char* dname = ggml_backend_dev_name(dev);
+    return (dname && *dname) ? dname : "Unknown";
+}
+
+bool dev_matches_backend_pref(ggml_backend_dev_t dev, int32_t pref) {
+    if (pref == INFER_BACKEND_AUTO) return true;
+    if (pref == INFER_BACKEND_CPU)  return false;
+    const char* bn = dev_backend_name(dev);
+    switch (pref) {
+        case INFER_BACKEND_CUDA:   return std::strncmp(bn, "CUDA", 4) == 0;
+        case INFER_BACKEND_VULKAN: return std::strncmp(bn, "Vulkan", 6) == 0;
+        case INFER_BACKEND_METAL:  return std::strncmp(bn, "Metal", 5) == 0;
+        case INFER_BACKEND_OPENCL: return std::strncmp(bn, "OpenCL", 6) == 0;
+        default:                   return true;
+    }
+}
+
 // Enumerate unique physical GPU/iGPU devices, deduplicating backends that expose
-// the same PCI device (e.g. CUDA0 + Vulkan0 on the same NVIDIA GPU), matching
-// llama.cpp's llama_prepare_model_devices() deduplication rules.
-std::vector<ggml_backend_dev_t> enumerate_unique_gpu_devices() {
-    std::vector<ggml_backend_dev_t> unique_devs;
-    std::vector<std::string> seen_ids;
+// the same PCI device (e.g. CUDA0 + Vulkan0 on the same NVIDIA GPU), strictly
+// keeping the highest-priority backend (CUDA > Metal > Vulkan > OpenCL) unless
+// an explicit backend_pref is specified.
+std::vector<ggml_backend_dev_t> enumerate_unique_gpu_devices(int32_t backend_pref = INFER_BACKEND_AUTO) {
+    std::vector<ggml_backend_dev_t> candidates;
     const size_t dev_count = ggml_backend_dev_count();
-    unique_devs.reserve(dev_count);
-    seen_ids.reserve(dev_count);
+    candidates.reserve(dev_count);
 
     for (size_t i = 0; i < dev_count; ++i) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
@@ -1324,6 +1785,26 @@ std::vector<ggml_backend_dev_t> enumerate_unique_gpu_devices() {
         if (dtype != GGML_BACKEND_DEVICE_TYPE_GPU && dtype != GGML_BACKEND_DEVICE_TYPE_IGPU) {
             continue;
         }
+        if (!dev_matches_backend_pref(dev, backend_pref)) {
+            continue;
+        }
+        candidates.push_back(dev);
+    }
+
+    // Sort: discrete GPUs before iGPUs, higher-priority backend (CUDA > Metal > Vulkan > OpenCL) first
+    std::stable_sort(candidates.begin(), candidates.end(), [](ggml_backend_dev_t a, ggml_backend_dev_t b) {
+        const bool a_dgpu = (ggml_backend_dev_type(a) == GGML_BACKEND_DEVICE_TYPE_GPU);
+        const bool b_dgpu = (ggml_backend_dev_type(b) == GGML_BACKEND_DEVICE_TYPE_GPU);
+        if (a_dgpu != b_dgpu) return a_dgpu;
+        return backend_priority_rank(dev_backend_name(a)) > backend_priority_rank(dev_backend_name(b));
+    });
+
+    std::vector<ggml_backend_dev_t> unique_devs;
+    std::vector<std::string> seen_ids;
+    unique_devs.reserve(candidates.size());
+    seen_ids.reserve(candidates.size());
+
+    for (ggml_backend_dev_t dev : candidates) {
         struct ggml_backend_dev_props props{};
         ggml_backend_dev_get_props(dev, &props);
         if (props.device_id && props.device_id[0] != '\0') {
@@ -1335,9 +1816,7 @@ std::vector<ggml_backend_dev_t> enumerate_unique_gpu_devices() {
                     break;
                 }
             }
-            if (duplicate) {
-                continue;
-            }
+            if (duplicate) continue;
             seen_ids.push_back(std::move(id_str));
         }
         unique_devs.push_back(dev);
@@ -1346,39 +1825,35 @@ std::vector<ggml_backend_dev_t> enumerate_unique_gpu_devices() {
 }
 
 uint64_t compute_gpu_compute_headroom(uint64_t total_vram) {
-    constexpr uint64_t MIN_HEADROOM = 384ULL * 1024ULL * 1024ULL;
-    constexpr uint64_t MAX_HEADROOM = 1024ULL * 1024ULL * 1024ULL;
+    // Base driver / allocator / fragmentation safety floor (tighter than old 384-1024 MiB
+    // because actual KV cache and compute scratchpad are now budgeted explicitly).
+    constexpr uint64_t MIN_HEADROOM = 192ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t MAX_HEADROOM = 512ULL * 1024ULL * 1024ULL;
     if (total_vram == 0) return MIN_HEADROOM;
-    return std::clamp<uint64_t>(total_vram / 12, MIN_HEADROOM, MAX_HEADROOM);
+    return std::clamp<uint64_t>(total_vram / 20, MIN_HEADROOM, MAX_HEADROOM);
 }
 
-bool infer_has_real_gpu() {
-    size_t count = ggml_backend_dev_count();
-    for (size_t i = 0; i < count; ++i) {
-        auto type = ggml_backend_dev_type(ggml_backend_dev_get(i));
-        if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-            return true;
-        }
-    }
-    return false;
+bool infer_has_real_gpu(int32_t backend_pref = INFER_BACKEND_AUTO) {
+    return !enumerate_unique_gpu_devices(backend_pref).empty();
 }
 
 int32_t pick_threads(bool full_gpu_offload, bool batch_phase) {
     if (g_cached_env_threads > 0) {
         return g_cached_env_threads;
     }
-    uint32_t phys = (g_cached_phys_cores > 0) ? g_cached_phys_cores : detect_physical_cores();
-    uint32_t base = (phys > 0) ? phys : 4;
+    const CpuTopology topo = (g_cached_phys_cores > 0 && g_cached_perf_cores > 0)
+        ? CpuTopology{ g_cached_phys_cores, g_cached_perf_cores, 0 }
+        : detect_cpu_topology();
+    const uint32_t phys = (topo.physical_cores > 0) ? topo.physical_cores : 4u;
+    const uint32_t perf = (topo.perf_cores > 0) ? topo.perf_cores : phys;
     if (full_gpu_offload && !batch_phase) {
-        return static_cast<int32_t>(std::min<uint32_t>(base, 4u));
+        // When all layers + lm_head execute on GPU, CPU only runs lightweight orchestration/sampling
+        return static_cast<int32_t>(std::min<uint32_t>(perf, 4u));
     }
-    return static_cast<int32_t>(base);
+    // Prefill is compute-bound (use all physical cores); decode is barrier/bandwidth-bound (use P-cores)
+    return static_cast<int32_t>(batch_phase ? phys : perf);
 }
- 
- 
- 
- 
- 
+
 enum ggml_type map_kv_type(int32_t kv_type) {
     switch (kv_type) {
         case INFER_KV_TYPE_F16:     return GGML_TYPE_F16;
@@ -1402,12 +1877,649 @@ int32_t read_model_meta_i32(struct llama_model* model, const std::string& key, i
     return fallback;
 }
 
+// Header-only GGUF model metadata & exact per-layer byte layout (zero tensor data allocation)
+struct GgufModelMeta {
+    std::string architecture;
+    std::string quant_name;
+    uint32_t    ftype               = 0;
+    uint32_t    n_layer             = 0;
+    uint32_t    n_ctx_train         = 0;
+    uint32_t    n_embd              = 0;
+    uint32_t    n_head              = 0;
+    uint32_t    n_head_kv           = 0;
+    uint32_t    head_dim_k          = 0;
+    uint32_t    head_dim_v          = 0;
+    uint32_t    sliding_window      = 0;
+    uint32_t    vocab_size          = 0;
+    uint32_t    n_expert            = 0;
+    uint32_t    n_expert_used       = 0;
+    int32_t     pooling_type        = 0;
+    bool        is_encoder_only     = false;
+
+    uint64_t    file_size_bytes     = 0;
+    uint64_t    total_weight_bytes  = 0;
+    uint64_t    token_embd_bytes    = 0;
+    uint64_t    output_weight_bytes = 0;
+    uint64_t    other_bytes         = 0;
+    uint64_t    moe_expert_bytes    = 0;
+    std::vector<uint64_t> layer_bytes;
+    std::vector<uint64_t> layer_moe_expert_bytes;
+};
+
+uint32_t gguf_read_u32_any(const struct gguf_context* gctx, const char* key, uint32_t fallback) {
+    if (!gctx || !key) return fallback;
+    const int64_t kid = gguf_find_key(gctx, key);
+    if (kid < 0) return fallback;
+    switch (gguf_get_kv_type(gctx, kid)) {
+        case GGUF_TYPE_UINT8:  return gguf_get_val_u8(gctx, kid);
+        case GGUF_TYPE_INT8:   { int8_t v = gguf_get_val_i8(gctx, kid); return v > 0 ? static_cast<uint32_t>(v) : fallback; }
+        case GGUF_TYPE_UINT16: return gguf_get_val_u16(gctx, kid);
+        case GGUF_TYPE_INT16:  { int16_t v = gguf_get_val_i16(gctx, kid); return v > 0 ? static_cast<uint32_t>(v) : fallback; }
+        case GGUF_TYPE_UINT32: return gguf_get_val_u32(gctx, kid);
+        case GGUF_TYPE_INT32:  { int32_t v = gguf_get_val_i32(gctx, kid); return v > 0 ? static_cast<uint32_t>(v) : fallback; }
+        case GGUF_TYPE_UINT64: { uint64_t v = gguf_get_val_u64(gctx, kid); return v <= UINT32_MAX ? static_cast<uint32_t>(v) : UINT32_MAX; }
+        case GGUF_TYPE_INT64:  { int64_t v = gguf_get_val_i64(gctx, kid); return (v > 0 && v <= UINT32_MAX) ? static_cast<uint32_t>(v) : fallback; }
+        case GGUF_TYPE_ARRAY: {
+            // Some architectures store per-layer head_count_kv as an array; use maximum across layers
+            const size_t n = gguf_get_arr_n(gctx, kid);
+            if (n == 0) return fallback;
+            const auto atype = gguf_get_arr_type(gctx, kid);
+            const void* data = gguf_get_arr_data(gctx, kid);
+            if (!data) return fallback;
+            uint32_t best = 0;
+            for (size_t i = 0; i < n; ++i) {
+                uint32_t v = 0;
+                if (atype == GGUF_TYPE_UINT32)      v = static_cast<const uint32_t*>(data)[i];
+                else if (atype == GGUF_TYPE_INT32)  { int32_t iv = static_cast<const int32_t*>(data)[i]; v = iv > 0 ? static_cast<uint32_t>(iv) : 0; }
+                else if (atype == GGUF_TYPE_UINT64) v = static_cast<uint32_t>(std::min<uint64_t>(UINT32_MAX, static_cast<const uint64_t*>(data)[i]));
+                if (v > best) best = v;
+            }
+            return best > 0 ? best : fallback;
+        }
+        default: return fallback;
+    }
+}
+
+bool inspect_gguf_metadata(const char* path, GgufModelMeta& out, std::string& err_out) {
+    out = GgufModelMeta{};
+    if (!path || !*path) {
+        err_out = "Null or empty GGUF path.";
+        return false;
+    }
+
+    auto parse_shard_tensors = [&](const struct gguf_context* gctx, uint64_t shard_file_sz) {
+        out.file_size_bytes += shard_file_sz;
+        const int64_t n_tensors = gguf_get_n_tensors(gctx);
+        for (int64_t ti = 0; ti < n_tensors; ++ti) {
+            const char* tname = gguf_get_tensor_name(gctx, ti);
+            const uint64_t tbytes = static_cast<uint64_t>(gguf_get_tensor_size(gctx, ti));
+            out.total_weight_bytes += tbytes;
+            if (!tname) {
+                out.other_bytes += tbytes;
+                continue;
+            }
+            if (std::strncmp(tname, "blk.", 4) == 0) {
+                char* endp = nullptr;
+                long idx = std::strtol(tname + 4, &endp, 10);
+                if (endp && *endp == '.' && idx >= 0 && idx < 4096) {
+                    if (static_cast<size_t>(idx) >= out.layer_bytes.size()) {
+                        out.layer_bytes.resize(static_cast<size_t>(idx) + 1, 0);
+                        out.layer_moe_expert_bytes.resize(static_cast<size_t>(idx) + 1, 0);
+                    }
+                    out.layer_bytes[static_cast<size_t>(idx)] += tbytes;
+                    if (std::strstr(endp, "_exps") != nullptr) {
+                        out.layer_moe_expert_bytes[static_cast<size_t>(idx)] += tbytes;
+                        out.moe_expert_bytes += tbytes;
+                    }
+                    continue;
+                }
+            }
+            if (std::strncmp(tname, "token_embd", 10) == 0 || std::strncmp(tname, "position_embd", 13) == 0) {
+                out.token_embd_bytes += tbytes;
+            } else if (std::strncmp(tname, "output", 6) == 0) {
+                out.output_weight_bytes += tbytes;
+            } else {
+                out.other_bytes += tbytes;
+            }
+        }
+    };
+
+    uint64_t primary_file_sz = 0;
+    ScopedFile mf(open_file_utf8(path, "rb"));
+    if (!mf || !file_size_64(mf.get(), primary_file_sz) || primary_file_sz == 0) {
+        err_out = "Failed to open or read model file from path: " + std::string(path);
+        return false;
+    }
+
+    struct gguf_init_params gparams{};
+    gparams.no_alloc = true;
+    gparams.ctx      = nullptr;
+
+    std::unique_ptr<struct gguf_context, decltype(&gguf_free)> gctx(
+        gguf_init_from_file_ptr(mf.get(), gparams), &gguf_free);
+    if (!gctx) {
+        err_out = "Invalid or unsupported GGUF file header: " + std::string(path);
+        return false;
+    }
+
+    const int64_t arch_id = gguf_find_key(gctx.get(), "general.architecture");
+    if (arch_id >= 0 && gguf_get_kv_type(gctx.get(), arch_id) == GGUF_TYPE_STRING) {
+        const char* a = gguf_get_val_str(gctx.get(), arch_id);
+        if (a) out.architecture = a;
+    }
+    if (out.architecture.empty()) {
+        out.architecture = "llama";
+    }
+
+    out.ftype = gguf_read_u32_any(gctx.get(), "general.file_type", 0);
+    const char* fn = llama_ftype_name(static_cast<enum llama_ftype>(out.ftype));
+    out.quant_name = (fn && *fn) ? fn : "unknown";
+
+    const std::string& arch = out.architecture;
+    out.n_layer       = gguf_read_u32_any(gctx.get(), (arch + ".block_count").c_str(), 0);
+    out.n_ctx_train   = gguf_read_u32_any(gctx.get(), (arch + ".context_length").c_str(), 0);
+    out.n_embd        = gguf_read_u32_any(gctx.get(), (arch + ".embedding_length").c_str(), 0);
+    out.n_head        = gguf_read_u32_any(gctx.get(), (arch + ".attention.head_count").c_str(), 0);
+    out.n_head_kv     = gguf_read_u32_any(gctx.get(), (arch + ".attention.head_count_kv").c_str(), out.n_head);
+    const uint32_t def_hd = (out.n_head > 0 && out.n_embd > 0) ? (out.n_embd / out.n_head) : 0;
+    out.head_dim_k    = gguf_read_u32_any(gctx.get(), (arch + ".attention.key_length").c_str(), def_hd);
+    out.head_dim_v    = gguf_read_u32_any(gctx.get(), (arch + ".attention.value_length").c_str(), out.head_dim_k);
+    out.sliding_window= gguf_read_u32_any(gctx.get(), (arch + ".attention.sliding_window").c_str(), 0);
+    out.n_expert      = gguf_read_u32_any(gctx.get(), (arch + ".expert_count").c_str(), 0);
+    out.n_expert_used = gguf_read_u32_any(gctx.get(), (arch + ".expert_used_count").c_str(), 0);
+    out.pooling_type  = static_cast<int32_t>(gguf_read_u32_any(gctx.get(), (arch + ".pooling_type").c_str(), 0));
+    out.is_encoder_only = (arch == "bert" || arch == "nomic-bert" || arch == "jina-bert-v2" ||
+                           arch == "t5encoder" || arch == "roberta" || arch == "neo-bert" ||
+                           out.pooling_type > 0);
+
+    const int64_t tok_id = gguf_find_key(gctx.get(), "tokenizer.ggml.tokens");
+    if (tok_id >= 0 && gguf_get_kv_type(gctx.get(), tok_id) == GGUF_TYPE_ARRAY) {
+        out.vocab_size = static_cast<uint32_t>(std::min<size_t>(gguf_get_arr_n(gctx.get(), tok_id), UINT32_MAX));
+    }
+    if (out.vocab_size == 0) {
+        out.vocab_size = gguf_read_u32_any(gctx.get(), (arch + ".vocab_size").c_str(), 32000);
+    }
+
+    if (out.n_layer > 0) {
+        out.layer_bytes.assign(out.n_layer, 0);
+        out.layer_moe_expert_bytes.assign(out.n_layer, 0);
+    }
+
+    parse_shard_tensors(gctx.get(), primary_file_sz);
+
+    // Handle multi-part split GGUF files (e.g. model-00001-of-00004.gguf)
+    const uint32_t split_count = gguf_read_u32_any(gctx.get(), "split.count", 1);
+    const uint32_t split_no    = gguf_read_u32_any(gctx.get(), "split.no", 0);
+    if (split_count > 1 && split_count <= 256) {
+        char prefix_buf[4096] = {};
+        if (llama_split_prefix(prefix_buf, sizeof(prefix_buf), path,
+                               static_cast<int32_t>(split_no), static_cast<int32_t>(split_count)) > 0) {
+            for (uint32_t s = 0; s < split_count; ++s) {
+                if (s == split_no) continue;
+                char shard_path[4096] = {};
+                if (llama_split_path(shard_path, sizeof(shard_path), prefix_buf,
+                                     static_cast<int32_t>(s), static_cast<int32_t>(split_count)) <= 0) {
+                    continue;
+                }
+                ScopedFile sf(open_file_utf8(shard_path, "rb"));
+                uint64_t ssz = 0;
+                if (!sf || !file_size_64(sf.get(), ssz)) continue;
+                std::unique_ptr<struct gguf_context, decltype(&gguf_free)> sgctx(
+                    gguf_init_from_file_ptr(sf.get(), gparams), &gguf_free);
+                if (sgctx) {
+                    parse_shard_tensors(sgctx.get(), ssz);
+                }
+            }
+        }
+    }
+
+    if (out.n_layer == 0 && !out.layer_bytes.empty()) {
+        out.n_layer = static_cast<uint32_t>(out.layer_bytes.size());
+    }
+    return true;
+}
+
+uint64_t calc_kv_bytes_per_layer_token(
+    uint32_t n_head_kv,
+    uint32_t head_dim_k,
+    uint32_t head_dim_v,
+    enum ggml_type type_k,
+    enum ggml_type type_v
+) {
+    if (n_head_kv == 0 || head_dim_k == 0 || head_dim_v == 0) return 0;
+    const uint64_t blck_k = std::max<uint64_t>(1, static_cast<uint64_t>(ggml_blck_size(type_k)));
+    const uint64_t blck_v = std::max<uint64_t>(1, static_cast<uint64_t>(ggml_blck_size(type_v)));
+    const uint64_t row_k  = (static_cast<uint64_t>(n_head_kv) * static_cast<uint64_t>(head_dim_k) * static_cast<uint64_t>(ggml_type_size(type_k))) / blck_k;
+    const uint64_t row_v  = (static_cast<uint64_t>(n_head_kv) * static_cast<uint64_t>(head_dim_v) * static_cast<uint64_t>(ggml_type_size(type_v))) / blck_v;
+    return row_k + row_v;
+}
+
+uint64_t estimate_compute_scratch_bytes(
+    const GgufModelMeta& meta,
+    uint32_t n_ctx,
+    uint32_t n_ubatch,
+    bool flash_attn_on,
+    bool single_output_logits
+) {
+    const uint64_t embd  = std::max<uint64_t>(meta.n_embd, 2048);
+    const uint64_t ub    = std::max<uint64_t>(n_ubatch, 128);
+    const uint64_t heads = std::max<uint64_t>(meta.n_head, 16);
+    const uint64_t vocab = std::max<uint64_t>(meta.vocab_size, 32000);
+
+    // Core activation / FFN intermediate scratchpad
+    uint64_t act_bytes = ub * embd * 4ULL * 14ULL;
+
+    // Output logits buffer in compute graph (n_outputs_max == 1 saves 300+ MiB on large vocabs!)
+    uint64_t logit_bytes = (single_output_logits ? 1ULL : ub) * vocab * 4ULL;
+
+    // Attention score matrix scratch: O(ub * ctx) when FA is OFF vs linear when FA is ON
+    uint64_t attn_bytes = 0;
+    if (!flash_attn_on) {
+        attn_bytes = heads * ub * static_cast<uint64_t>(n_ctx) * 4ULL;
+        // Clamp against pathological estimates on huge context sizes
+        attn_bytes = std::min<uint64_t>(attn_bytes, 2048ULL * 1024ULL * 1024ULL);
+    } else {
+        attn_bytes = heads * ub * 128ULL * 4ULL;
+    }
+
+    uint64_t total = act_bytes + logit_bytes + attn_bytes;
+    constexpr uint64_t MIN_SCRATCH = 64ULL * 1024ULL * 1024ULL;
+    return std::max<uint64_t>(total, MIN_SCRATCH);
+}
+
+uint32_t pick_auto_tier_ctx(uint64_t total_vram, uint64_t free_sys_ram, bool gpu_enabled) {
+    if (!gpu_enabled || total_vram == 0) {
+        if (free_sys_ram >= (16000ULL * 1024ULL * 1024ULL)) return 8192;
+        if (free_sys_ram >= (6000ULL * 1024ULL * 1024ULL))  return 4096;
+        return 2048;
+    }
+    // Strictly monotonic VRAM tiers (fixes legacy bug where 8-12 GiB GPUs dropped to 4096)
+    if (total_vram <= (4600ULL * 1024ULL * 1024ULL))  return 2048;
+    if (total_vram <= (6500ULL * 1024ULL * 1024ULL))  return 4096;
+    if (total_vram <= (14000ULL * 1024ULL * 1024ULL)) return 8192;
+    return 16384;
+}
+
+uint64_t query_effective_vram_budget(
+    const infer_model_params& mparams,
+    uint64_t& out_total_vram,
+    uint64_t& out_free_vram,
+    std::string* out_primary_backend = nullptr
+) {
+    out_total_vram = 0;
+    out_free_vram  = 0;
+    const auto unique_devs = enumerate_unique_gpu_devices(mparams.backend_pref);
+    if (unique_devs.empty()) {
+        if (out_primary_backend) *out_primary_backend = "CPU";
+        return 0;
+    }
+    if (out_primary_backend) {
+        *out_primary_backend = dev_backend_name(unique_devs[0]);
+    }
+
+    bool has_custom_split = false;
+    double split_weight_sum = 0.0;
+    for (size_t i = 0; i < 128; ++i) {
+        if (mparams.tensor_split[i] > 0.0f) {
+            has_custom_split = true;
+            split_weight_sum += static_cast<double>(mparams.tensor_split[i]);
+        }
+    }
+
+    size_t dgpu_count = 0;
+    for (ggml_backend_dev_t dev : unique_devs) {
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) dgpu_count++;
+    }
+
+    std::vector<uint64_t> dev_frees;
+    std::vector<uint64_t> dev_totals;
+    dev_frees.reserve(unique_devs.size());
+    dev_totals.reserve(unique_devs.size());
+
+    for (ggml_backend_dev_t dev : unique_devs) {
+        size_t df = 0, dt = 0;
+        ggml_backend_dev_memory(dev, &df, &dt);
+        dev_frees.push_back(static_cast<uint64_t>(df));
+        dev_totals.push_back(static_cast<uint64_t>(dt));
+    }
+
+    if (mparams.split_mode == 0) {
+        size_t idx = (mparams.main_gpu >= 0 && static_cast<size_t>(mparams.main_gpu) < unique_devs.size())
+                         ? static_cast<size_t>(mparams.main_gpu)
+                         : 0;
+        out_total_vram = dev_totals[idx];
+        out_free_vram  = dev_frees[idx];
+        const uint64_t headroom = compute_gpu_compute_headroom(dev_totals[idx]);
+        return (dev_frees[idx] > headroom) ? (dev_frees[idx] - headroom) : 0;
+    }
+
+    if (has_custom_split && split_weight_sum > 0.0) {
+        uint64_t usable_sum = 0;
+        uint64_t split_bounded = UINT64_MAX;
+        for (size_t idx = 0; idx < unique_devs.size() && idx < 128; ++idx) {
+            double w = static_cast<double>(mparams.tensor_split[idx]);
+            if (w > 0.0) {
+                out_total_vram += dev_totals[idx];
+                out_free_vram  += dev_frees[idx];
+                const uint64_t hr = compute_gpu_compute_headroom(dev_totals[idx]);
+                const uint64_t avail = (dev_frees[idx] > hr) ? (dev_frees[idx] - hr) : 0;
+                double ratio = w / split_weight_sum;
+                uint64_t dev_cap = static_cast<uint64_t>(static_cast<double>(avail) / ratio);
+                split_bounded = std::min<uint64_t>(split_bounded, dev_cap);
+                usable_sum += avail;
+            }
+        }
+        return std::min<uint64_t>(usable_sum, split_bounded);
+    }
+
+    uint64_t usable_sum = 0;
+    for (size_t idx = 0; idx < unique_devs.size(); ++idx) {
+        auto dtype = ggml_backend_dev_type(unique_devs[idx]);
+        if (dgpu_count > 0 && dtype != GGML_BACKEND_DEVICE_TYPE_GPU) continue;
+        out_total_vram += dev_totals[idx];
+        out_free_vram  += dev_frees[idx];
+        const uint64_t hr = compute_gpu_compute_headroom(dev_totals[idx]);
+        if (dev_frees[idx] > hr) {
+            usable_sum += (dev_frees[idx] - hr);
+        }
+    }
+    return usable_sum;
+}
+
+bool compute_gguf_plan_internal(
+    const GgufModelMeta& meta,
+    const infer_model_params& mparams,
+    infer_gguf_plan& plan
+) {
+    std::memset(&plan, 0, sizeof(plan));
+    plan.struct_size = sizeof(infer_gguf_plan);
+
+    copy_cstr_trunc(plan.architecture, sizeof(plan.architecture), meta.architecture.c_str());
+    copy_cstr_trunc(plan.quant_name, sizeof(plan.quant_name), meta.quant_name.c_str());
+    plan.n_layer             = meta.n_layer;
+    plan.n_ctx_train         = meta.n_ctx_train;
+    plan.n_embd              = meta.n_embd;
+    plan.n_head              = meta.n_head;
+    plan.n_head_kv           = meta.n_head_kv;
+    plan.vocab_size          = meta.vocab_size;
+    plan.n_expert            = meta.n_expert;
+    plan.n_expert_used       = meta.n_expert_used;
+    plan.file_size_bytes     = meta.file_size_bytes;
+    plan.total_weight_bytes  = meta.total_weight_bytes;
+    plan.token_embd_bytes    = meta.token_embd_bytes;
+    plan.output_weight_bytes = meta.output_weight_bytes;
+    plan.moe_expert_bytes    = meta.moe_expert_bytes;
+
+    uint64_t layer_sum = 0;
+    for (uint64_t b : meta.layer_bytes) layer_sum += b;
+    plan.avg_layer_bytes = (meta.n_layer > 0) ? (layer_sum / meta.n_layer) : 0;
+
+    uint64_t ram_total = 0, ram_avail = 0;
+    query_system_ram(ram_total, ram_avail);
+
+    uint64_t total_vram = 0, free_vram = 0;
+    std::string backend_name;
+    const uint64_t gpu_budget_base = query_effective_vram_budget(mparams, total_vram, free_vram, &backend_name);
+
+    const bool want_cpu_only = (mparams.n_gpu_layers == 0 || mparams.backend_pref == INFER_BACKEND_CPU);
+    const bool has_gpu       = (!want_cpu_only && total_vram > 0);
+    const bool explicit_gpu_requested =
+        mparams.strict_gpu ||
+        (mparams.n_gpu_layers > 0 && mparams.n_gpu_layers < 999) ||
+        (mparams.backend_pref != INFER_BACKEND_AUTO && mparams.backend_pref != INFER_BACKEND_CPU);
+
+    if (explicit_gpu_requested && !has_gpu) {
+        plan.can_load = false;
+        copy_cstr_trunc(plan.reason, sizeof(plan.reason),
+                        "GPU acceleration explicitly requested, but no compatible GPU backend/device is available.");
+        return true;
+    }
+
+    // Resolve target KV types & Flash Attention based on profile & explicit settings
+    int32_t kv_k = (mparams.kv_type_k == INFER_KV_TYPE_DEFAULT) ? INFER_KV_TYPE_F16 : mparams.kv_type_k;
+    int32_t kv_v = (mparams.kv_type_v == INFER_KV_TYPE_DEFAULT) ? INFER_KV_TYPE_F16 : mparams.kv_type_v;
+    bool fa_on = (mparams.flash_attn_mode != INFER_FLASH_ATTN_DISABLED) || mparams.flash_attn;
+    if (kv_v == INFER_KV_TYPE_Q8_0 || kv_v == INFER_KV_TYPE_Q4_0) {
+        fa_on = true; // Quantized V cache requires Flash Attention in llama.cpp
+    }
+
+    uint32_t target_ctx = (mparams.requested_ctx > 0)
+        ? mparams.requested_ctx
+        : pick_auto_tier_ctx(total_vram, ram_avail, has_gpu);
+    if (meta.n_ctx_train > 0 && target_ctx > meta.n_ctx_train) {
+        if (mparams.requested_ctx > 0 && !mparams.allow_ctx_reduction) {
+            plan.can_load = false;
+            std::string r = "Requested context (" + std::to_string(mparams.requested_ctx) +
+                            ") exceeds model training context (" + std::to_string(meta.n_ctx_train) + ").";
+            copy_cstr_trunc(plan.reason, sizeof(plan.reason), r.c_str());
+            return true;
+        }
+        target_ctx = meta.n_ctx_train;
+    }
+    target_ctx = std::max<uint32_t>(target_ctx, 256u);
+
+    const uint32_t eff_ubatch = std::min<uint32_t>(
+        target_ctx,
+        (mparams.n_ubatch > 0) ? mparams.n_ubatch : DEFAULT_UBATCH_CAP
+    );
+    const bool single_logits = !meta.is_encoder_only;
+    const bool is_moe = (meta.n_expert > 1 && meta.moe_expert_bytes > 0);
+    bool use_moe_cpu = mparams.moe_cpu_experts;
+    bool offload_kqv = (mparams.offload_kqv != 0);
+
+    // Helper to evaluate backward GPU layer packing matching llama-model.cpp:
+    // output.weight offloads FIRST (ngl >= 1), then blk.(N-1) down to blk.0.
+    struct PackResult {
+        int32_t  gpu_layers         = 0;
+        uint64_t gpu_weights        = 0;
+        uint64_t gpu_kv             = 0;
+        uint64_t gpu_compute        = 0;
+        uint64_t cpu_weights        = 0;
+        uint64_t cpu_kv             = 0;
+        bool     fits_full_gpu      = false;
+    };
+
+    auto evaluate_pack = [&](uint32_t ctx_len, int32_t tk_enum, int32_t tv_enum, bool fa, bool moe_cpu, bool kqv_gpu) -> PackResult {
+        PackResult pr{};
+        const enum ggml_type tk = map_kv_type(tk_enum);
+        const enum ggml_type tv = map_kv_type(tv_enum);
+        const uint64_t bpt = calc_kv_bytes_per_layer_token(meta.n_head_kv, meta.head_dim_k, meta.head_dim_v, tk, tv);
+        const uint32_t eff_kv_ctx = (meta.sliding_window > 0 && meta.sliding_window < ctx_len)
+            ? ctx_len // Conservative unless pure SWA; llama.cpp allocates full unless swa_full=false
+            : ctx_len;
+        const uint64_t kv_per_layer = static_cast<uint64_t>(eff_kv_ctx) * bpt;
+        const uint64_t scratch = estimate_compute_scratch_bytes(meta, ctx_len, std::min(ctx_len, eff_ubatch), fa, single_logits);
+
+        if (!has_gpu || gpu_budget_base <= scratch) {
+            pr.gpu_layers  = 0;
+            pr.cpu_weights = meta.total_weight_bytes;
+            pr.cpu_kv      = static_cast<uint64_t>(meta.n_layer) * kv_per_layer;
+            return pr;
+        }
+
+        pr.gpu_compute = scratch;
+        const uint64_t vram_for_weights_and_kv = gpu_budget_base - scratch;
+        const bool auto_ngl = (mparams.n_gpu_layers < 0 || mparams.n_gpu_layers >= 999);
+        const int32_t max_ngl_allowed = auto_ngl
+            ? static_cast<int32_t>(meta.n_layer) + 1
+            : std::min<int32_t>(mparams.n_gpu_layers, static_cast<int32_t>(meta.n_layer) + 1);
+
+        uint64_t used_vram = 0;
+        int32_t placed = 0;
+
+        // Layer index n_layer (output.weight + output_norm) is offloaded FIRST
+        if (max_ngl_allowed >= 1 && used_vram + meta.output_weight_bytes <= vram_for_weights_and_kv) {
+            used_vram      += meta.output_weight_bytes;
+            pr.gpu_weights += meta.output_weight_bytes;
+            placed = 1;
+
+            // Pack transformer layers backwards from n_layer - 1 down to 0
+            for (int32_t li = static_cast<int32_t>(meta.n_layer) - 1; li >= 0 && placed < max_ngl_allowed; --li) {
+                const size_t uli = static_cast<size_t>(li);
+                uint64_t lbytes = (uli < meta.layer_bytes.size() && meta.layer_bytes[uli] > 0)
+                    ? meta.layer_bytes[uli]
+                    : plan.avg_layer_bytes;
+                if (moe_cpu && uli < meta.layer_moe_expert_bytes.size()) {
+                    lbytes = (lbytes > meta.layer_moe_expert_bytes[uli]) ? (lbytes - meta.layer_moe_expert_bytes[uli]) : 0;
+                }
+                const uint64_t lkv = kqv_gpu ? kv_per_layer : 0;
+                if (used_vram + lbytes + lkv <= vram_for_weights_and_kv) {
+                    used_vram      += lbytes + lkv;
+                    pr.gpu_weights += lbytes;
+                    pr.gpu_kv      += lkv;
+                    placed++;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        pr.gpu_layers = placed;
+        pr.fits_full_gpu = (placed >= static_cast<int32_t>(meta.n_layer) + 1);
+        pr.cpu_weights = (meta.total_weight_bytes > pr.gpu_weights) ? (meta.total_weight_bytes - pr.gpu_weights) : 0;
+        const uint64_t total_kv = static_cast<uint64_t>(meta.n_layer) * kv_per_layer;
+        pr.cpu_kv = (total_kv > pr.gpu_kv) ? (total_kv - pr.gpu_kv) : 0;
+        return pr;
+    };
+
+    PackResult best = evaluate_pack(target_ctx, kv_k, kv_v, fa_on, use_moe_cpu, offload_kqv);
+
+    // Profile-driven optimization:
+    // - MAX_SPEED / BALANCED: if F16 KV caused spilling a few layers to CPU, try Q8_0 KV + FA
+    //   because keeping 100% of layers on GPU is 1.5x-3x faster than spilling to CPU!
+    if (has_gpu && !best.fits_full_gpu &&
+        (mparams.profile == INFER_PROFILE_MAX_SPEED || mparams.profile == INFER_PROFILE_BALANCED) &&
+        mparams.kv_type_k == INFER_KV_TYPE_DEFAULT && mparams.kv_type_v == INFER_KV_TYPE_DEFAULT &&
+        mparams.flash_attn_mode != INFER_FLASH_ATTN_DISABLED) {
+        PackResult q8_try = evaluate_pack(target_ctx, INFER_KV_TYPE_Q8_0, INFER_KV_TYPE_Q8_0, true, use_moe_cpu, offload_kqv);
+        if (q8_try.gpu_layers > best.gpu_layers) {
+            kv_k  = INFER_KV_TYPE_Q8_0;
+            kv_v  = INFER_KV_TYPE_Q8_0;
+            fa_on = true;
+            best  = q8_try;
+        }
+    }
+
+    // - MAX_MODEL_SIZE: prioritize Q8_0 -> Q4_0 KV, MoE CPU expert offloading, and CPU KV if needed
+    if (has_gpu && mparams.profile == INFER_PROFILE_MAX_MODEL_SIZE) {
+        if (mparams.kv_type_k == INFER_KV_TYPE_DEFAULT && mparams.kv_type_v == INFER_KV_TYPE_DEFAULT &&
+            mparams.flash_attn_mode != INFER_FLASH_ATTN_DISABLED) {
+            kv_k  = INFER_KV_TYPE_Q8_0;
+            kv_v  = INFER_KV_TYPE_Q8_0;
+            fa_on = true;
+            best  = evaluate_pack(target_ctx, kv_k, kv_v, fa_on, use_moe_cpu, offload_kqv);
+            if (!best.fits_full_gpu) {
+                PackResult q4_try = evaluate_pack(target_ctx, INFER_KV_TYPE_Q4_0, INFER_KV_TYPE_Q4_0, true, use_moe_cpu, offload_kqv);
+                if (q4_try.gpu_layers > best.gpu_layers) {
+                    kv_k = INFER_KV_TYPE_Q4_0;
+                    kv_v = INFER_KV_TYPE_Q4_0;
+                    best = q4_try;
+                }
+            }
+        }
+        if (is_moe && !best.fits_full_gpu && !use_moe_cpu) {
+            PackResult moe_try = evaluate_pack(target_ctx, kv_k, kv_v, fa_on, true, offload_kqv);
+            if (moe_try.gpu_layers > best.gpu_layers) {
+                use_moe_cpu = true;
+                best        = moe_try;
+            }
+        }
+        if (!best.fits_full_gpu && mparams.offload_kqv < 0) {
+            PackResult cpu_kv_try = evaluate_pack(target_ctx, kv_k, kv_v, fa_on, use_moe_cpu, false);
+            if (cpu_kv_try.gpu_layers > best.gpu_layers + 1) {
+                offload_kqv = false;
+                best        = cpu_kv_try;
+            }
+        }
+    }
+
+    // If auto/reducible context and we didn't fit KV cache in RAM, shrink context cleanly
+    const uint64_t cpu_headroom = (ram_avail > 0)
+        ? std::clamp<uint64_t>(ram_avail / 8, 256ULL * 1024ULL * 1024ULL, 1024ULL * 1024ULL * 1024ULL)
+        : (512ULL * 1024ULL * 1024ULL);
+
+    auto check_ram_fit = [&](const PackResult& pr) -> bool {
+        if (ram_avail == 0 && ram_total == 0) return true; // Unknown OS RAM
+        const uint64_t cpu_scratch = (pr.fits_full_gpu) ? (64ULL * 1024ULL * 1024ULL) : (256ULL * 1024ULL * 1024ULL);
+        const uint64_t mandatory_ram = pr.cpu_kv + cpu_scratch +
+            ((!mparams.use_mmap || mparams.use_mlock) ? pr.cpu_weights : 0);
+        if (ram_avail > cpu_headroom && mandatory_ram > (ram_avail - cpu_headroom)) {
+            return false;
+        }
+        // Even with mmap, total resident CPU weights + KV shouldn't exceed total physical RAM
+        if (ram_total > 0 && (pr.cpu_weights + pr.cpu_kv) > (ram_total * 95ULL / 100ULL)) {
+            return false;
+        }
+        return true;
+    };
+
+    while (!check_ram_fit(best) && target_ctx > 256 && (mparams.requested_ctx == 0 || mparams.allow_ctx_reduction)) {
+        target_ctx = std::max<uint32_t>(256u, target_ctx / 2);
+        best = evaluate_pack(target_ctx, kv_k, kv_v, fa_on, use_moe_cpu, offload_kqv);
+    }
+
+    const bool ram_ok = check_ram_fit(best);
+    const uint64_t cpu_scratch_est = best.fits_full_gpu ? (64ULL * 1024ULL * 1024ULL) : (256ULL * 1024ULL * 1024ULL);
+
+    plan.est_kv_cache_bytes          = best.gpu_kv + best.cpu_kv;
+    plan.est_compute_bytes           = best.gpu_compute;
+    plan.est_vram_required_bytes     = best.gpu_weights + best.gpu_kv + best.gpu_compute;
+    plan.est_ram_required_bytes      = best.cpu_weights + best.cpu_kv + cpu_scratch_est;
+    plan.recommended_gpu_layers      = best.gpu_layers;
+    plan.recommended_ctx             = target_ctx;
+    plan.recommended_kv_type_k       = kv_k;
+    plan.recommended_kv_type_v       = kv_v;
+    plan.recommended_flash_attn      = fa_on;
+    plan.recommended_moe_cpu_experts = use_moe_cpu;
+    plan.fits_full_gpu               = has_gpu && best.fits_full_gpu && ram_ok;
+    plan.fits_hybrid                 = has_gpu && (best.gpu_layers > 0) && !best.fits_full_gpu && ram_ok;
+    plan.fits_cpu                    = (ram_total == 0) ||
+                                       ((meta.total_weight_bytes + plan.est_kv_cache_bytes) <= (ram_total * 95ULL / 100ULL) &&
+                                        ((mparams.use_mmap && !mparams.use_mlock) ||
+                                         (ram_avail > cpu_headroom && (meta.total_weight_bytes + plan.est_kv_cache_bytes) <= (ram_avail - cpu_headroom))));
+
+    if (!ram_ok) {
+        plan.can_load = false;
+        std::string r = "Insufficient system RAM: model requires ~" +
+                        std::to_string(plan.est_ram_required_bytes / (1024ULL * 1024ULL)) +
+                        " MiB RAM, available " +
+                        std::to_string(ram_avail / (1024ULL * 1024ULL)) + " MiB (total " +
+                        std::to_string(ram_total / (1024ULL * 1024ULL)) + " MiB).";
+        copy_cstr_trunc(plan.reason, sizeof(plan.reason), r.c_str());
+    } else if (mparams.strict_gpu && best.gpu_layers == 0) {
+        plan.can_load = false;
+        std::string r = "Strict GPU mode failed: 0 layers fit in free VRAM (" +
+                        std::to_string(free_vram / (1024ULL * 1024ULL)) + " MiB free on " + backend_name + ").";
+        copy_cstr_trunc(plan.reason, sizeof(plan.reason), r.c_str());
+    } else {
+        plan.can_load = true;
+        std::string r;
+        if (plan.fits_full_gpu) {
+            r = "Full GPU residency on " + backend_name + " (" + std::to_string(best.gpu_layers) + "/" +
+                std::to_string(meta.n_layer + 1) + " layers, ~" +
+                std::to_string(plan.est_vram_required_bytes / (1024ULL * 1024ULL)) + " MiB VRAM" +
+                (use_moe_cpu ? ", MoE experts on CPU RAM" : "") + ").";
+        } else if (plan.fits_hybrid) {
+            r = "Hybrid GPU/CPU on " + backend_name + " (" + std::to_string(best.gpu_layers) + "/" +
+                std::to_string(meta.n_layer + 1) + " layers on GPU, ~" +
+                std::to_string(plan.est_vram_required_bytes / (1024ULL * 1024ULL)) + " MiB VRAM + ~" +
+                std::to_string(plan.est_ram_required_bytes / (1024ULL * 1024ULL)) + " MiB RAM).";
+        } else {
+            r = "CPU-only execution (~" +
+                std::to_string(plan.est_ram_required_bytes / (1024ULL * 1024ULL)) + " MiB RAM).";
+        }
+        copy_cstr_trunc(plan.reason, sizeof(plan.reason), r.c_str());
+    }
+    return true;
+}
+
 uint32_t calculate_safe_n_ctx(
     struct llama_model* model,
     uint32_t requested_ctx,
     int32_t n_gpu_layers,
     enum ggml_type type_k,
-    enum ggml_type type_v
+    enum ggml_type type_v,
+    const infer_model_params* mparams_opt = nullptr
 ) {
     constexpr uint32_t CONSERVATIVE_FALLBACK_CTX = 512;
 
@@ -1416,47 +2528,14 @@ uint32_t calculate_safe_n_ctx(
     }
 
     uint32_t max_train = static_cast<uint32_t>(llama_model_n_ctx_train(model));
+    infer_model_params mp = mparams_opt ? *mparams_opt : make_default_model_params();
 
-    uint64_t total_vram = 0;
-    uint64_t free_vram  = 0;
-    const auto gpu_devs = enumerate_unique_gpu_devices();
-    size_t dgpu_count = 0;
-    for (ggml_backend_dev_t dev : gpu_devs) {
-        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-            dgpu_count++;
-        }
-    }
-    for (ggml_backend_dev_t dev : gpu_devs) {
-        auto dtype = ggml_backend_dev_type(dev);
-        const bool use_dev = (dgpu_count > 0)
-                                 ? (dtype == GGML_BACKEND_DEVICE_TYPE_GPU)
-                                 : (dtype == GGML_BACKEND_DEVICE_TYPE_GPU || dtype == GGML_BACKEND_DEVICE_TYPE_IGPU);
-        if (use_dev) {
-            size_t dev_free = 0, dev_total = 0;
-            ggml_backend_dev_memory(dev, &dev_free, &dev_total);
-            total_vram += static_cast<uint64_t>(dev_total);
-            free_vram  += static_cast<uint64_t>(dev_free);
-        }
-    }
-
+    uint64_t total_vram = 0, free_vram = 0;
+    const uint64_t usable_vram_after_base = query_effective_vram_budget(mp, total_vram, free_vram);
     uint64_t free_sys_ram = query_system_free_ram();
 
-    uint32_t auto_tier_ctx = DEFAULT_FALLBACK_CTX;
-    if (total_vram == 0 || n_gpu_layers == 0) {
-        if (free_sys_ram >= (12000ULL * 1024ULL * 1024ULL)) {
-            auto_tier_ctx = 8192;
-        } else if (free_sys_ram > 0 && free_sys_ram < (3072ULL * 1024ULL * 1024ULL)) {
-            auto_tier_ctx = 2048;
-        } else {
-            auto_tier_ctx = 4096;
-        }
-    } else if (total_vram <= (4600ULL * 1024ULL * 1024ULL)) {
-        auto_tier_ctx = 2048;
-    } else if (total_vram <= (6500ULL * 1024ULL * 1024ULL)) {
-        auto_tier_ctx = 8192;
-    } else if (total_vram >= (14000ULL * 1024ULL * 1024ULL)) {
-        auto_tier_ctx = 16384;
-    }
+    const bool gpu_enabled = (total_vram > 0 && n_gpu_layers != 0 && mp.backend_pref != INFER_BACKEND_CPU);
+    uint32_t auto_tier_ctx = pick_auto_tier_ctx(total_vram, free_sys_ram, gpu_enabled);
 
     uint32_t target_ctx = (requested_ctx > 0) ? requested_ctx : auto_tier_ctx;
     if (max_train > 0) {
@@ -1485,59 +2564,58 @@ uint32_t calculate_safe_n_ctx(
         head_dim_v = read_model_meta_i32(model, arch + ".attention.value_length", head_dim_k);
     }
 
-    const size_t blck_k = std::max<size_t>(1, ggml_blck_size(type_k));
-    const size_t blck_v = std::max<size_t>(1, ggml_blck_size(type_v));
-    const size_t row_bytes_k = (static_cast<size_t>(n_head_kv) * static_cast<size_t>(head_dim_k) * ggml_type_size(type_k)) / blck_k;
-    const size_t row_bytes_v = (static_cast<size_t>(n_head_kv) * static_cast<size_t>(head_dim_v) * ggml_type_size(type_v)) / blck_v;
-    const size_t bytes_per_layer_token = row_bytes_k + row_bytes_v;
+    const uint64_t bytes_per_layer_token = calc_kv_bytes_per_layer_token(
+        static_cast<uint32_t>(n_head_kv),
+        static_cast<uint32_t>(head_dim_k),
+        static_cast<uint32_t>(head_dim_v),
+        type_k, type_v
+    );
 
     if (bytes_per_layer_token == 0) {
         return fallback_ctx;
     }
 
-    const int32_t gpu_layers = (total_vram > 0 && n_gpu_layers != 0)
-        ? ((n_gpu_layers < 0) ? n_layer : std::min<int32_t>(n_gpu_layers, n_layer))
+    // Account for output.weight taking 1 slot in n_gpu_layers
+    const int32_t gpu_kv_layers = (gpu_enabled && mp.offload_kqv != 0)
+        ? ((n_gpu_layers < 0) ? n_layer : std::min<int32_t>(std::max<int32_t>(0, n_gpu_layers - 1), n_layer))
         : 0;
-    const int32_t cpu_layers = n_layer - gpu_layers;
+    const int32_t cpu_kv_layers = n_layer - gpu_kv_layers;
 
-    if (gpu_layers == 0 && free_sys_ram == 0) {
-        return fallback_ctx;
-    }
-    if (gpu_layers > 0 && free_vram == 0 && free_sys_ram == 0) {
-        return fallback_ctx;
-    }
+    if (gpu_kv_layers == 0 && free_sys_ram == 0) return fallback_ctx;
+    if (gpu_kv_layers > 0 && free_vram == 0 && free_sys_ram == 0) return fallback_ctx;
 
-    const uint64_t gpu_headroom = compute_gpu_compute_headroom(total_vram);
     const uint64_t cpu_headroom = (free_sys_ram > 0)
-        ? std::clamp<uint64_t>(free_sys_ram / 6, 256ULL * 1024ULL * 1024ULL, 1024ULL * 1024ULL * 1024ULL)
+        ? std::clamp<uint64_t>(free_sys_ram / 8, 256ULL * 1024ULL * 1024ULL, 1024ULL * 1024ULL * 1024ULL)
         : (1024ULL * 1024ULL * 1024ULL);
 
+    // Reserve minimal compute scratch on top of base driver headroom (model weights are already loaded in VRAM here!)
+    const uint64_t post_load_scratch = 160ULL * 1024ULL * 1024ULL;
     uint64_t max_tokens_gpu = UINT64_MAX;
-    if (gpu_layers > 0 && free_vram > 0) {
-        if (free_vram <= gpu_headroom) {
+    if (gpu_kv_layers > 0 && free_vram > 0) {
+        if (usable_vram_after_base <= post_load_scratch) {
             max_tokens_gpu = 0;
         } else {
-            const uint64_t avail_vram = free_vram - gpu_headroom;
-            const uint64_t gpu_bpt = static_cast<uint64_t>(gpu_layers) * static_cast<uint64_t>(bytes_per_layer_token);
+            const uint64_t avail_vram = usable_vram_after_base - post_load_scratch;
+            const uint64_t gpu_bpt = static_cast<uint64_t>(gpu_kv_layers) * bytes_per_layer_token;
             max_tokens_gpu = avail_vram / gpu_bpt;
         }
     }
 
     uint64_t max_tokens_cpu = UINT64_MAX;
-    if (cpu_layers > 0 && free_sys_ram > 0) {
+    if (cpu_kv_layers > 0 && free_sys_ram > 0) {
         if (free_sys_ram <= cpu_headroom) {
             max_tokens_cpu = 0;
         } else {
             const uint64_t avail_ram = free_sys_ram - cpu_headroom;
-            const uint64_t cpu_bpt = static_cast<uint64_t>(cpu_layers) * static_cast<uint64_t>(bytes_per_layer_token);
+            const uint64_t cpu_bpt = static_cast<uint64_t>(cpu_kv_layers) * bytes_per_layer_token;
             max_tokens_cpu = avail_ram / cpu_bpt;
         }
-    } else if (gpu_layers > 0 && free_vram == 0 && free_sys_ram > 0) {
+    } else if (gpu_kv_layers > 0 && free_vram == 0 && free_sys_ram > 0) {
         if (free_sys_ram <= cpu_headroom) {
             max_tokens_cpu = 0;
         } else {
             const uint64_t avail_ram = free_sys_ram - cpu_headroom;
-            const uint64_t total_bpt = static_cast<uint64_t>(n_layer) * static_cast<uint64_t>(bytes_per_layer_token);
+            const uint64_t total_bpt = static_cast<uint64_t>(n_layer) * bytes_per_layer_token;
             max_tokens_cpu = avail_ram / total_bpt;
         }
     }
@@ -1562,16 +2640,50 @@ struct has_flash_attn_type : std::false_type {};
 template <typename T>
 struct has_flash_attn_type<T, std::void_t<decltype(std::declval<T&>().flash_attn_type)>> : std::true_type {};
 
+template <typename T, typename = void>
+struct has_n_outputs_max : std::false_type {};
+
+template <typename T>
+struct has_n_outputs_max<T, std::void_t<decltype(std::declval<T&>().n_outputs_max = 1u)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct has_tensor_buft_overrides : std::false_type {};
+
+template <typename T>
+struct has_tensor_buft_overrides<T, std::void_t<decltype(std::declval<T&>().tensor_buft_overrides)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct has_model_devices : std::false_type {};
+
+template <typename T>
+struct has_model_devices<T, std::void_t<decltype(std::declval<T&>().devices)>> : std::true_type {};
+
 template <typename CtxParams = struct llama_context_params>
-void apply_flash_attn_param(CtxParams& ctx_params, bool enable) {
-    if constexpr (has_flash_attn_bool<CtxParams>::value) {
-        ctx_params.flash_attn = enable;
-    } else if constexpr (has_flash_attn_type<CtxParams>::value) {
+void apply_flash_attn_mode_param(CtxParams& ctx_params, int32_t fa_mode) {
+    if constexpr (has_flash_attn_type<CtxParams>::value) {
         using FaEnum = decltype(ctx_params.flash_attn_type);
-        ctx_params.flash_attn_type = static_cast<FaEnum>(enable ? 1 : 0);
+        if (fa_mode == INFER_FLASH_ATTN_DISABLED) {
+            ctx_params.flash_attn_type = static_cast<FaEnum>(0); // LLAMA_FLASH_ATTN_TYPE_DISABLED
+        } else if (fa_mode == INFER_FLASH_ATTN_ENABLED) {
+            ctx_params.flash_attn_type = static_cast<FaEnum>(1); // LLAMA_FLASH_ATTN_TYPE_ENABLED
+        } else {
+            ctx_params.flash_attn_type = static_cast<FaEnum>(-1); // LLAMA_FLASH_ATTN_TYPE_AUTO
+        }
+    } else if constexpr (has_flash_attn_bool<CtxParams>::value) {
+        ctx_params.flash_attn = (fa_mode != INFER_FLASH_ATTN_DISABLED);
     } else {
         (void)ctx_params;
-        (void)enable;
+        (void)fa_mode;
+    }
+}
+
+template <typename CtxParams = struct llama_context_params>
+void apply_n_outputs_max_param(CtxParams& ctx_params, uint32_t max_out) {
+    if constexpr (has_n_outputs_max<CtxParams>::value) {
+        ctx_params.n_outputs_max = max_out;
+    } else {
+        (void)ctx_params;
+        (void)max_out;
     }
 }
 
@@ -1694,15 +2806,27 @@ UniqueSampler create_sampler(
         if (!add_sampler_checked(llama_sampler_init_top_k(params.top_k), "top_k")) {
             return UniqueSampler(nullptr, &llama_sampler_free);
         }
-    }
-    if (params.top_p > 0.0f && params.top_p < 1.0f) {
-        if (!add_sampler_checked(llama_sampler_init_top_p(params.top_p, 1), "top_p")) {
-            return UniqueSampler(nullptr, &llama_sampler_free);
+        if (params.top_p > 0.0f && params.top_p < 1.0f) {
+            if (!add_sampler_checked(llama_sampler_init_top_p(params.top_p, 1), "top_p")) {
+                return UniqueSampler(nullptr, &llama_sampler_free);
+            }
         }
-    }
-    if (params.min_p > 0.0f && params.min_p < 1.0f) {
-        if (!add_sampler_checked(llama_sampler_init_min_p(params.min_p, 1), "min_p")) {
-            return UniqueSampler(nullptr, &llama_sampler_free);
+        if (params.min_p > 0.0f && params.min_p < 1.0f) {
+            if (!add_sampler_checked(llama_sampler_init_min_p(params.min_p, 1), "min_p")) {
+                return UniqueSampler(nullptr, &llama_sampler_free);
+            }
+        }
+    } else {
+        // When top_k is disabled, apply min_p before top_p to prune the 128K-256K vocab prior to sorting
+        if (params.min_p > 0.0f && params.min_p < 1.0f) {
+            if (!add_sampler_checked(llama_sampler_init_min_p(params.min_p, 1), "min_p")) {
+                return UniqueSampler(nullptr, &llama_sampler_free);
+            }
+        }
+        if (params.top_p > 0.0f && params.top_p < 1.0f) {
+            if (!add_sampler_checked(llama_sampler_init_top_p(params.top_p, 1), "top_p")) {
+                return UniqueSampler(nullptr, &llama_sampler_free);
+            }
         }
     }
 
@@ -1723,7 +2847,8 @@ UniqueSampler create_sampler(
 bool render_chat_template_with_fallback(
     infer_ctx* ctx,
     const std::vector<struct llama_chat_message>& llama_msgs,
-    std::string& out_rendered
+    std::string& out_rendered,
+    bool add_ass = true
 ) {
     const char* model_tmpl = llama_model_chat_template(ctx->model, nullptr);
     const char* active_tmpl = !ctx->custom_chat_template.empty()
@@ -1732,10 +2857,10 @@ bool render_chat_template_with_fallback(
 
     auto try_apply = [&](const char* tmpl) -> bool {
         if (!tmpl || !*tmpl) return false;
-        int alloc_size = llama_chat_apply_template(tmpl, llama_msgs.data(), llama_msgs.size(), true, nullptr, 0);
+        int alloc_size = llama_chat_apply_template(tmpl, llama_msgs.data(), llama_msgs.size(), add_ass, nullptr, 0);
         if (alloc_size <= 0) return false;
         std::vector<char> buf(static_cast<size_t>(alloc_size) + 1, '\0');
-        int written = llama_chat_apply_template(tmpl, llama_msgs.data(), llama_msgs.size(), true, buf.data(), static_cast<int32_t>(buf.size()));
+        int written = llama_chat_apply_template(tmpl, llama_msgs.data(), llama_msgs.size(), add_ass, buf.data(), static_cast<int32_t>(buf.size()));
         if (written < 0) return false;
         out_rendered.assign(buf.data(), static_cast<size_t>(written));
         return true;
@@ -1757,6 +2882,60 @@ bool render_chat_template_with_fallback(
     return false;
 }
 
+int compute_system_keep_tokens(
+    infer_ctx* ctx,
+    const struct llama_vocab* vocab,
+    const std::vector<struct llama_chat_message>& llama_msgs,
+    bool add_bos
+) {
+    size_t sys_count = 0;
+    while (sys_count < llama_msgs.size() &&
+           (std::strcmp(llama_msgs[sys_count].role, "system") == 0 ||
+            std::strcmp(llama_msgs[sys_count].role, "developer") == 0)) {
+        sys_count++;
+    }
+    if (sys_count == 0) return 0;
+
+    std::vector<struct llama_chat_message> sys_msgs(
+        llama_msgs.begin(), llama_msgs.begin() + static_cast<std::ptrdiff_t>(sys_count));
+    std::string sys_formatted;
+    // Pass add_ass=false so n_keep counts exact system tokens without trailing assistant header
+    if (render_chat_template_with_fallback(ctx, sys_msgs, sys_formatted, false)) {
+        int32_t sys_toks = 0;
+        if (tokenize_checked(vocab, sys_formatted.c_str(), sys_formatted.size(), add_bos, true, nullptr, &sys_toks) && sys_toks > 0) {
+            return std::min<int>(sys_toks, static_cast<int>(ctx->n_ctx) / 2);
+        }
+    }
+    return 0;
+}
+
+bool ensure_reusable_batch(infer_ctx* ctx, int32_t cap) {
+    if (!ctx || cap <= 0) return false;
+    if (ctx->reusable_batch_cap >= cap && ctx->reusable_batch.token && ctx->reusable_batch.pos &&
+        ctx->reusable_batch.n_seq_id && ctx->reusable_batch.seq_id && ctx->reusable_batch.logits) {
+        return true;
+    }
+    if (ctx->reusable_batch_cap > 0) {
+        llama_batch_free(ctx->reusable_batch);
+        ctx->reusable_batch = llama_batch{};
+        ctx->reusable_batch_cap = 0;
+    }
+    struct llama_batch b = llama_batch_init(cap, 0, 1);
+    if (!b.token || !b.pos || !b.n_seq_id || !b.seq_id || !b.logits) {
+        llama_batch_free(b);
+        return false;
+    }
+    for (int32_t k = 0; k < cap; ++k) {
+        if (!b.seq_id[k]) {
+            llama_batch_free(b);
+            return false;
+        }
+    }
+    ctx->reusable_batch     = b;
+    ctx->reusable_batch_cap = cap;
+    return true;
+}
+
 bool validate_chat_messages(infer_ctx* ctx, const infer_chat_msg* msgs, size_t num_msgs) {
     for (size_t i = 0; i < num_msgs; ++i) {
         if (!msgs[i].role || !msgs[i].content) {
@@ -1772,6 +2951,11 @@ bool validate_chat_messages(infer_ctx* ctx, const infer_chat_msg* msgs, size_t n
 }
 
 void free_model_resources_locked(infer_ctx* ctx) {
+    if (ctx->reusable_batch_cap > 0) {
+        llama_batch_free(ctx->reusable_batch);
+        ctx->reusable_batch     = llama_batch{};
+        ctx->reusable_batch_cap = 0;
+    }
     if (ctx->sampler) {
         llama_sampler_free(ctx->sampler);
         ctx->sampler      = nullptr;
@@ -1786,15 +2970,24 @@ void free_model_resources_locked(infer_ctx* ctx) {
         ctx->model = nullptr;
     }
     ctx->special_lookup.clear();
-    ctx->model_fingerprint = 0;
-    ctx->n_ctx             = 0;
-    ctx->n_keep            = 0;
+    ctx->model_fingerprint      = 0;
+    ctx->n_ctx                  = 0;
+    ctx->n_keep                 = 0;
+    ctx->kv_shifted             = false;
     ctx->n_past.store(0, std::memory_order_relaxed);
     ctx->chat_history.clear();
     ctx->active_kv_tokens.clear();
     ctx->loaded_model_path.clear();
-    ctx->loaded_model_params = infer_model_default_params();
-    ctx->loaded_gpu_layers   = 0;
+    ctx->loaded_model_params    = make_default_model_params();
+    ctx->loaded_gpu_layers      = 0;
+    ctx->n_batch_active         = 0;
+    ctx->n_ubatch_active        = 0;
+    ctx->n_threads_active       = 0;
+    ctx->n_threads_batch_active = 0;
+    ctx->flash_attn_active      = false;
+    ctx->model_size_bytes       = 0;
+    ctx->kv_cache_bytes_est     = 0;
+    ctx->backend_name           = "CPU";
 }
 
 bool execute_decode(
@@ -1808,8 +3001,16 @@ bool execute_decode(
 ) {
     if (out_generated_text) out_generated_text->clear();
 
+    const double t_call_start = monotonic_ms();
+    ctx->last_prompt_eval_ms  = 0.0;
+    ctx->last_eval_ms         = 0.0;
+    ctx->last_ttft_ms         = 0.0;
+    ctx->last_total_gen_ms    = 0.0;
+    ctx->last_prompt_tokens   = 0;
+    ctx->last_eval_tokens     = 0;
+
     const struct llama_vocab* vocab = llama_model_get_vocab(ctx->model);
-    const int effective_batch_cap = std::min<int>(DEFAULT_BATCH_CAP, static_cast<int>(llama_n_batch(ctx->lctx)));
+    const int effective_batch_cap = static_cast<int>(llama_n_batch(ctx->lctx));
     size_t prefix_len = 0;
 
     if (append_to_existing_past) {
@@ -1879,6 +3080,7 @@ bool execute_decode(
             }
             llama_memory_seq_add(llama_get_memory(ctx->lctx), 0, n_keep + n_discard, current_past, -n_discard);
             current_past -= n_discard;
+            ctx->kv_shifted = true;
 
             if (ctx->active_kv_tokens.size() > static_cast<size_t>(n_keep + n_discard)) {
                 ctx->active_kv_tokens.erase(
@@ -1914,16 +3116,11 @@ bool execute_decode(
         }
     }
 
-
-
-int start_past = append_to_existing_past ? ctx->n_past.load(std::memory_order_relaxed) : 0;
+    int start_past = append_to_existing_past ? ctx->n_past.load(std::memory_order_relaxed) : 0;
 
     if (start_past == 0 && ctx->n_keep <= 0) {
         ctx->n_keep = std::min<int>(static_cast<int>(prompt_tokens.size()), static_cast<int>(ctx->n_ctx) / 4);
     }
-	
-	
-   
 
     const size_t delta_size = prompt_tokens.size() - prefix_len;
     const llama_token* delta_ptr = prompt_tokens.data() + prefix_len;
@@ -1933,30 +3130,15 @@ int start_past = append_to_existing_past ? ctx->n_past.load(std::memory_order_re
         return false;
     }
 
-  if (effective_batch_cap <= 0) {
-        ctx->set_error("Invalid effective batch capacity.");
+    if (effective_batch_cap <= 0 || !ensure_reusable_batch(ctx, effective_batch_cap)) {
+        ctx->set_error("Failed to prepare reusable llama_batch buffers.");
         return false;
     }
 
-    struct llama_batch batch = llama_batch_init(effective_batch_cap, 0, 1);
-    struct BatchGuard {
-        struct llama_batch& b;
-        ~BatchGuard() { llama_batch_free(b); }
-    } batch_guard{batch};
-
-    if (!batch.token || !batch.pos || !batch.n_seq_id || !batch.seq_id || !batch.logits) {
-        ctx->set_error("Failed to allocate llama_batch internal buffers.");
-        return false;
-    }
-    for (int k = 0; k < effective_batch_cap; ++k) {
-        if (!batch.seq_id[k]) {
-            ctx->set_error("Failed to allocate llama_batch sequence ID array.");
-            return false;
-        }
-    }
-
+    struct llama_batch& batch = ctx->reusable_batch;
     PrefillRollbackGuard prefill_guard{ctx, start_past, false};
 
+    const double t_prefill_start = monotonic_ms();
     if (delta_size > 0) {
         for (size_t i = 0; i < delta_size; ) {
             if (ctx->abort_flag.load(std::memory_order_relaxed)) {
@@ -1964,17 +3146,16 @@ int start_past = append_to_existing_past ? ctx->n_past.load(std::memory_order_re
                 return false;
             }
 
-            batch.n_tokens = 0;
-            int chunk = std::min<int>(effective_batch_cap, static_cast<int>(delta_size - i));
+            const int chunk = std::min<int>(effective_batch_cap, static_cast<int>(delta_size - i));
+            batch.n_tokens = chunk;
 
             for (int j = 0; j < chunk; ++j) {
-                size_t idx = i + static_cast<size_t>(j);
+                const size_t idx   = i + static_cast<size_t>(j);
                 batch.token[j]     = delta_ptr[idx];
                 batch.pos[j]       = static_cast<llama_pos>(start_past + static_cast<int>(idx));
                 batch.n_seq_id[j]  = 1;
                 batch.seq_id[j][0] = 0;
                 batch.logits[j]    = (idx == delta_size - 1);
-                batch.n_tokens++;
             }
 
             if (llama_decode(ctx->lctx, batch) != 0) {
@@ -1987,10 +3168,14 @@ int start_past = append_to_existing_past ? ctx->n_past.load(std::memory_order_re
 
         ctx->active_kv_tokens.insert(ctx->active_kv_tokens.end(), delta_ptr, delta_ptr + delta_size);
     }
+    const double t_prefill_end = monotonic_ms();
+    ctx->last_prompt_eval_ms = t_prefill_end - t_prefill_start;
+    ctx->last_prompt_tokens  = static_cast<uint32_t>(std::min<size_t>(delta_size, UINT32_MAX));
 
     prefill_guard.completed = true;
 
-    int n_cur = start_past + static_cast<int>(delta_size);
+    const int prefill_end_past = start_past + static_cast<int>(delta_size);
+    int n_cur = prefill_end_past;
     ctx->n_past.store(n_cur, std::memory_order_relaxed);
 
     std::vector<std::string> active_stops;
@@ -2011,6 +3196,8 @@ int start_past = append_to_existing_past ? ctx->n_past.load(std::memory_order_re
     const int32_t default_cap = static_cast<int32_t>(std::min<uint32_t>(ctx->n_ctx, static_cast<uint32_t>(INT32_MAX)));
     const int32_t token_limit = (max_tokens > 0) ? max_tokens : default_cap;
     bool execution_success = true;
+    double t_first_tok = 0.0;
+    bool   have_first_tok = false;
 
     auto rollback_stop_tokens = [&](size_t stop_byte_offset) {
         for (const auto& e : tok_log) {
@@ -2058,6 +3245,7 @@ int start_past = append_to_existing_past ? ctx->n_past.load(std::memory_order_re
             }
             llama_memory_seq_add(llama_get_memory(ctx->lctx), 0, n_keep + n_discard, n_cur, -n_discard);
             n_cur -= n_discard;
+            ctx->kv_shifted = true;
 
             if (ctx->active_kv_tokens.size() > static_cast<size_t>(n_keep + n_discard)) {
                 ctx->active_kv_tokens.erase(
@@ -2087,8 +3275,7 @@ int start_past = append_to_existing_past ? ctx->n_past.load(std::memory_order_re
         llama_token new_token_id = llama_sampler_sample(ctx->sampler, ctx->lctx, -1);
 
         if (llama_vocab_is_eog(vocab, new_token_id)) {
-            if (append_to_existing_past && n_cur > 0) {
-                batch.n_tokens     = 0;
+            if (append_to_existing_past && n_cur > 0 && n_cur < static_cast<int>(ctx->n_ctx)) {
                 batch.token[0]     = new_token_id;
                 batch.pos[0]       = static_cast<llama_pos>(n_cur);
                 batch.n_seq_id[0]  = 1;
@@ -2103,15 +3290,16 @@ int start_past = append_to_existing_past ? ctx->n_past.load(std::memory_order_re
             break;
         }
 
-        int n_chars = llama_token_to_piece(vocab, new_token_id, piece_buf.data(), static_cast<int32_t>(piece_buf.size()), 0, false);
+        // Leave 1 byte for trailing NUL so StreamOutputBuffer can use its zero-copy fast path
+        int n_chars = llama_token_to_piece(vocab, new_token_id, piece_buf.data(), static_cast<int32_t>(piece_buf.size() - 1), 0, false);
         if (n_chars < 0) {
             if (n_chars == INT32_MIN) {
                 ctx->set_error("Token piece length overflow.");
                 execution_success = false;
                 break;
             }
-            piece_buf.resize(static_cast<size_t>(-n_chars) + 1);
-            n_chars = llama_token_to_piece(vocab, new_token_id, piece_buf.data(), static_cast<int32_t>(piece_buf.size()), 0, false);
+            piece_buf.resize(static_cast<size_t>(-n_chars) + 2);
+            n_chars = llama_token_to_piece(vocab, new_token_id, piece_buf.data(), static_cast<int32_t>(piece_buf.size() - 1), 0, false);
             if (n_chars < 0) {
                 ctx->set_error("Token piece translation failed repeatedly.");
                 execution_success = false;
@@ -2119,7 +3307,14 @@ int start_past = append_to_existing_past ? ctx->n_past.load(std::memory_order_re
             }
         }
 
+        if (!have_first_tok) {
+            t_first_tok = monotonic_ms();
+            have_first_tok = true;
+            ctx->last_ttft_ms = t_first_tok - t_call_start;
+        }
+
         if (n_chars > 0) {
+            piece_buf[static_cast<size_t>(n_chars)] = '\0';
             cum_bytes += static_cast<size_t>(n_chars);
             if (out_generated_text) {
                 out_generated_text->append(piece_buf.data(), static_cast<size_t>(n_chars));
@@ -2136,13 +3331,12 @@ int start_past = append_to_existing_past ? ctx->n_past.load(std::memory_order_re
                     rollback_stop_tokens(out_buf.stop_offset());
                 }
 
-                if (append_to_existing_past && n_cur > 0 && !out_buf.user_aborted()) {
+                if (append_to_existing_past && n_cur > 0 && !out_buf.user_aborted() && n_cur < static_cast<int>(ctx->n_ctx)) {
                     llama_token term_token = llama_vocab_eot(vocab);
                     if (term_token == LLAMA_TOKEN_NULL) {
                         term_token = llama_vocab_eos(vocab);
                     }
                     if (term_token != LLAMA_TOKEN_NULL) {
-                        batch.n_tokens     = 0;
                         batch.token[0]     = term_token;
                         batch.pos[0]       = static_cast<llama_pos>(n_cur);
                         batch.n_seq_id[0]  = 1;
@@ -2159,15 +3353,54 @@ int start_past = append_to_existing_past ? ctx->n_past.load(std::memory_order_re
             }
         }
 
-        batch.n_tokens     = 0;
+        generated_tokens++;
+
+        // Avoid wasted logits computation / double llama_decode on the final token at token_limit
+        if (generated_tokens >= token_limit) {
+            if (append_to_existing_past && n_cur < static_cast<int>(ctx->n_ctx)) {
+                llama_token term_token = llama_vocab_eot(vocab);
+                if (term_token == LLAMA_TOKEN_NULL) {
+                    term_token = llama_vocab_eos(vocab);
+                }
+                const bool can_append_term = (term_token != LLAMA_TOKEN_NULL) &&
+                                             (effective_batch_cap >= 2) &&
+                                             (n_cur + 1 < static_cast<int>(ctx->n_ctx));
+                batch.token[0]     = new_token_id;
+                batch.pos[0]       = static_cast<llama_pos>(n_cur);
+                batch.n_seq_id[0]  = 1;
+                batch.seq_id[0][0] = 0;
+                batch.logits[0]    = false;
+                batch.n_tokens     = 1;
+                if (can_append_term) {
+                    batch.token[1]     = term_token;
+                    batch.pos[1]       = static_cast<llama_pos>(n_cur + 1);
+                    batch.n_seq_id[1]  = 1;
+                    batch.seq_id[1][0] = 0;
+                    batch.logits[1]    = false;
+                    batch.n_tokens     = 2;
+                }
+                if (llama_decode(ctx->lctx, batch) == 0) {
+                    ctx->active_kv_tokens.push_back(new_token_id);
+                    if (track_stops) tok_log.emplace_back(n_cur, cum_bytes);
+                    n_cur++;
+                    if (can_append_term) {
+                        ctx->active_kv_tokens.push_back(term_token);
+                        n_cur++;
+                    }
+                    ctx->n_past.store(n_cur, std::memory_order_relaxed);
+                }
+            }
+            break;
+        }
+
         batch.token[0]     = new_token_id;
         batch.pos[0]       = static_cast<llama_pos>(n_cur);
         batch.n_seq_id[0]  = 1;
         batch.seq_id[0][0] = 0;
         batch.logits[0]    = true;
         batch.n_tokens     = 1;
- 
- if (llama_decode(ctx->lctx, batch) != 0) {
+
+        if (llama_decode(ctx->lctx, batch) != 0) {
             out_buf.flush_remaining();
             if (safe_kv_seq_rm(ctx, 0, n_cur, -1)) {
                 ctx->n_past.store(n_cur, std::memory_order_relaxed);
@@ -2177,34 +3410,17 @@ int start_past = append_to_existing_past ? ctx->n_past.load(std::memory_order_re
             } else {
                 ctx->set_error("llama_decode failed during token generation.");
             }
+            const double t_fail = monotonic_ms();
+            ctx->last_total_gen_ms = t_fail - t_call_start;
+            ctx->last_eval_tokens  = static_cast<uint32_t>(generated_tokens);
+            ctx->last_eval_ms      = have_first_tok ? (t_fail - t_first_tok) : 0.0;
             return false;
         }
 
         ctx->active_kv_tokens.push_back(new_token_id);
         if (track_stops) tok_log.emplace_back(n_cur, cum_bytes);
         n_cur++;
-        generated_tokens++;
         ctx->n_past.store(n_cur, std::memory_order_relaxed);
-    }
-
-    if (generated_tokens >= token_limit && append_to_existing_past && n_cur > 0 && execution_success) {
-        llama_token term_token = llama_vocab_eot(vocab);
-        if (term_token == LLAMA_TOKEN_NULL) {
-            term_token = llama_vocab_eos(vocab);
-        }
-        if (term_token != LLAMA_TOKEN_NULL) {
-            batch.n_tokens     = 0;
-            batch.token[0]     = term_token;
-            batch.pos[0]       = static_cast<llama_pos>(n_cur);
-            batch.n_seq_id[0]  = 1;
-            batch.seq_id[0][0] = 0;
-            batch.logits[0]    = false;
-            batch.n_tokens     = 1;
-            if (llama_decode(ctx->lctx, batch) == 0) {
-                ctx->active_kv_tokens.push_back(term_token);
-                n_cur++;
-            }
-        }
     }
 
     out_buf.flush_remaining();
@@ -2228,8 +3444,74 @@ int start_past = append_to_existing_past ? ctx->n_past.load(std::memory_order_re
         execution_success = false;
     }
 
+    // Keep KV cache aligned with recorded history if aborted mid-generation:
+    // drop partial assistant tokens after prefill_end_past so next turn never hits stale partial KV.
+    if (!execution_success && append_to_existing_past && !ctx->kv_shifted && n_cur > prefill_end_past) {
+        if (safe_kv_seq_rm(ctx, 0, prefill_end_past, -1)) {
+            n_cur = prefill_end_past;
+            if (ctx->active_kv_tokens.size() > static_cast<size_t>(n_cur)) {
+                ctx->active_kv_tokens.resize(static_cast<size_t>(n_cur));
+            }
+        }
+    }
+
+    const double t_end = monotonic_ms();
+    ctx->last_total_gen_ms = t_end - t_call_start;
+    ctx->last_eval_tokens  = static_cast<uint32_t>(generated_tokens);
+    ctx->last_eval_ms      = have_first_tok ? (t_end - t_first_tok) : 0.0;
+    if (have_first_tok) {
+        // On async GPU backends (CUDA/Vulkan/Metal), llama_decode() returns on submission and
+        // synchronizes when the first token logits are read by llama_sampler_sample().
+        ctx->last_prompt_eval_ms = t_first_tok - t_prefill_start;
+    } else {
+        ctx->last_prompt_eval_ms = t_end - t_prefill_start;
+        ctx->last_ttft_ms = t_end - t_call_start;
+    }
+
     ctx->n_past.store(n_cur, std::memory_order_relaxed);
     return execution_success;
+}
+
+bool infer_generate_chat_internal_owned(
+    infer_ctx* ctx,
+    std::vector<OwnedMsg>&& new_history,
+    int32_t max_tokens,
+    infer_stream_cb_v2 callback,
+    void* user_data
+) {
+    const struct llama_vocab* vocab = llama_model_get_vocab(ctx->model);
+
+    std::vector<struct llama_chat_message> llama_msgs;
+    llama_msgs.reserve(new_history.size());
+    for (const auto& m : new_history) {
+        llama_msgs.push_back({ m.role.c_str(), m.content.c_str() });
+    }
+
+    std::string formatted;
+    if (!render_chat_template_with_fallback(ctx, llama_msgs, formatted, true)) {
+        return false;
+    }
+
+    bool add_bos = want_bos(vocab, formatted.c_str());
+    std::vector<llama_token> prompt_tokens;
+    if (!tokenize_checked(vocab, formatted.c_str(), formatted.size(), add_bos, true, &prompt_tokens) ||
+        prompt_tokens.empty()) {
+        ctx->set_error("Failed to tokenize rendered chat prompt.");
+        return false;
+    }
+
+    ctx->n_keep = compute_system_keep_tokens(ctx, vocab, llama_msgs, add_bos);
+
+    std::string generated_response;
+    bool res = execute_decode(ctx, prompt_tokens, true, max_tokens, callback, user_data, &generated_response);
+    if (ctx->n_past.load(std::memory_order_relaxed) > 0) {
+        if (res) {
+            std::string safe_response = neutralize_special_fast(generated_response.c_str(), ctx->special_lookup);
+            new_history.push_back({ "assistant", std::move(safe_response) });
+        }
+        ctx->chat_history = std::move(new_history);
+    }
+    return res;
 }
 
 bool infer_generate_chat_internal(
@@ -2240,8 +3522,6 @@ bool infer_generate_chat_internal(
     infer_stream_cb_v2 callback,
     void* user_data
 ) {
-    const struct llama_vocab* vocab = llama_model_get_vocab(ctx->model);
-
     std::vector<OwnedMsg> new_history;
     new_history.reserve(num_msgs + 1);
     for (size_t i = 0; i < num_msgs; ++i) {
@@ -2250,59 +3530,146 @@ bool infer_generate_chat_internal(
             neutralize_special_fast(msgs[i].content, ctx->special_lookup)
         });
     }
+    return infer_generate_chat_internal_owned(ctx, std::move(new_history), max_tokens, callback, user_data);
+}
 
-    std::vector<struct llama_chat_message> llama_msgs;
-    llama_msgs.reserve(num_msgs);
-    for (const auto& m : new_history) {
-        llama_msgs.push_back({ m.role.c_str(), m.content.c_str() });
+bool start_async_chat_impl(
+    infer_ctx* ctx,
+    const infer_chat_msg* msgs,
+    size_t num_msgs,
+    int32_t max_tokens,
+    infer_stream_cb v1_cb,
+    infer_stream_cb_v2 v2_cb,
+    void* user_data
+) {
+    if (!ctx || !msgs || num_msgs == 0 || (!v1_cb && !v2_cb)) return false;
+    if (ctx->shutting_down.load(std::memory_order_acquire)) {
+        ctx->set_error("Context is shutting down.");
+        return false;
     }
+    if (!validate_chat_messages(ctx, msgs, num_msgs)) return false;
 
-    std::string formatted;
-    if (!render_chat_template_with_fallback(ctx, llama_msgs, formatted)) {
+    bool expected = false;
+    if (!ctx->is_generating.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        ctx->set_error("Inference context is currently busy.");
         return false;
     }
 
- 
- 
- bool add_bos = want_bos(vocab, formatted.c_str());
-    std::vector<llama_token> prompt_tokens;
-    if (!tokenize_checked(vocab, formatted.c_str(), formatted.size(), add_bos, true, &prompt_tokens) ||
-        prompt_tokens.empty()) {
-        ctx->set_error("Failed to tokenize rendered chat prompt.");
+    if (ctx->shutting_down.load(std::memory_order_acquire)) {
+        release_gen(ctx);
+        ctx->set_error("Context is shutting down.");
         return false;
     }
 
- size_t sys_count = 0;
-    while (sys_count < llama_msgs.size() &&
-           ( std::strcmp(llama_msgs[sys_count].role, "system") == 0 ||
-             std::strcmp(llama_msgs[sys_count].role, "developer") == 0 )) {
-        sys_count++;
+    if (!ctx->model || !ctx->lctx || !ctx->sampler) {
+        ctx->set_error("Model and context are not initialized.");
+        release_gen(ctx);
+        return false;
     }
-    ctx->n_keep = 0;
-    if (sys_count > 0) {
-        std::vector<struct llama_chat_message> sys_msgs(llama_msgs.begin(), llama_msgs.begin() + static_cast<std::ptrdiff_t>(sys_count));
-        std::string sys_formatted;
-        if (render_chat_template_with_fallback(ctx, sys_msgs, sys_formatted)) {
-            int32_t sys_toks = 0;
-            if (tokenize_checked(vocab, sys_formatted.c_str(), sys_formatted.size(), add_bos, true, nullptr, &sys_toks) && sys_toks > 0) {
-                ctx->n_keep = std::min<int>(sys_toks, static_cast<int>(ctx->n_ctx) / 2);
+
+    try {
+        AsyncChatTask task{};
+        task.msgs.reserve(num_msgs + 1);
+        for (size_t i = 0; i < num_msgs; ++i) {
+            task.msgs.push_back({
+                msgs[i].role,
+                neutralize_special_fast(msgs[i].content, ctx->special_lookup)
+            });
+        }
+        task.max_tokens = max_tokens;
+        task.v1_cb      = v1_cb;
+        task.v2_cb      = v2_cb;
+        task.user_data  = user_data;
+
+        std::unique_lock<std::mutex> wlock(ctx->worker_mutex);
+
+        if (ctx->shutting_down.load(std::memory_order_acquire)) {
+            wlock.unlock();
+            release_gen(ctx);
+            ctx->set_error("Context is shutting down.");
+            return false;
+        }
+
+        ctx->abort_flag.store(false, std::memory_order_release);
+        ctx->clear_error();
+        const bool prev_success = ctx->last_success.load(std::memory_order_acquire);
+        ctx->last_success.store(false, std::memory_order_release);
+
+        try {
+            if (!ctx->async_worker.joinable()) {
+                ctx->worker_stop = false;
+                ctx->async_worker = std::thread([ctx]() noexcept {
+                    while (true) {
+                        AsyncChatTask current_task{};
+                        {
+                            std::unique_lock<std::mutex> lk(ctx->worker_mutex);
+                            ctx->worker_cv.wait(lk, [ctx]() {
+                                return ctx->worker_has_task || ctx->worker_stop;
+                            });
+                            if (ctx->worker_stop && !ctx->worker_has_task) {
+                                break;
+                            }
+                            current_task = std::move(ctx->worker_task);
+                            ctx->worker_has_task = false;
+                        }
+
+                        struct WorkerFlagGuard {
+                            infer_ctx* c;
+                            ~WorkerFlagGuard() noexcept { release_gen(c); }
+                        } flag_guard{ctx};
+
+                        try {
+                            ctx->active_gen_thread_id.store(std::this_thread::get_id(), std::memory_order_release);
+
+                            if (ctx->shutting_down.load(std::memory_order_acquire)) {
+                                ctx->last_success.store(false, std::memory_order_release);
+                                ctx->set_error("Generation aborted due to context shutdown.");
+                                continue;
+                            }
+
+                            bool res = false;
+                            if (current_task.v2_cb) {
+                                res = infer_generate_chat_internal_owned(
+                                    ctx, std::move(current_task.msgs), current_task.max_tokens,
+                                    current_task.v2_cb, current_task.user_data);
+                            } else {
+                                V1StreamThunk thunk{current_task.v1_cb, current_task.user_data};
+                                res = infer_generate_chat_internal_owned(
+                                    ctx, std::move(current_task.msgs), current_task.max_tokens,
+                                    v1_stream_adapter, &thunk);
+                            }
+                            ctx->last_success.store(res, std::memory_order_release);
+                        } catch (const std::exception& e) {
+                            ctx->last_success.store(false, std::memory_order_release);
+                            try { ctx->set_error(e.what()); } catch (...) {}
+                        } catch (...) {
+                            ctx->last_success.store(false, std::memory_order_release);
+                            try { ctx->set_error("Unknown exception during async chat generation."); } catch (...) {}
+                        }
+                    }
+                });
             }
-        }
-    }
 
-    std::string generated_response;
- 
- 
- 
-    bool res = execute_decode(ctx, prompt_tokens, true, max_tokens, callback, user_data, &generated_response);
-    if (ctx->n_past.load(std::memory_order_relaxed) > 0) {
-        if (res) {
-            std::string safe_response = neutralize_special_fast(generated_response.c_str(), ctx->special_lookup);
-            new_history.push_back({ "assistant", std::move(safe_response) });
+            ctx->worker_task     = std::move(task);
+            ctx->worker_has_task = true;
+            wlock.unlock();
+            ctx->worker_cv.notify_one();
+        } catch (...) {
+            ctx->worker_has_task = false;
+            ctx->last_success.store(prev_success, std::memory_order_release);
+            throw;
         }
-        ctx->chat_history = std::move(new_history);
+
+        return true;
+    } catch (const std::exception& e) {
+        try { ctx->set_error(e.what()); } catch (...) {}
+        release_gen(ctx);
+        return false;
+    } catch (...) {
+        try { ctx->set_error("Unknown exception launching async thread."); } catch (...) {}
+        release_gen(ctx);
+        return false;
     }
-    return res;
 }
 
 } // anonymous namespace
@@ -2341,22 +3708,306 @@ infer_sampler_params infer_sampler_default_params(void) {
     return p;
 }
 
-infer_model_params infer_model_default_params(void) {
-    infer_model_params p{};
-    p.struct_size         = sizeof(infer_model_params);
+// Legacy v2.3.0 binary-ABI export: returns exact v2.3.0 struct size so precompiled
+// v2.3.0 binaries calling infer_model_default_params() never suffer sret stack overflow.
+INFER_API infer_model_params_v230 infer_model_default_params(void) {
+    infer_model_params_v230 p{};
+    p.struct_size         = sizeof(infer_model_params_v230);
     p.requested_ctx       = 0;
     p.n_gpu_layers        = -1;
     p.use_mmap            = true;
     p.use_mlock           = false;
     p.flash_attn          = false;
-    p.kv_type_k           = INFER_KV_TYPE_F16;
-    p.kv_type_v           = INFER_KV_TYPE_F16;
+    p.kv_type_k           = INFER_KV_TYPE_DEFAULT;
+    p.kv_type_v           = INFER_KV_TYPE_DEFAULT;
     p.allow_ctx_reduction = false;
     p.chat_template       = nullptr;
     std::memset(p.tensor_split, 0, sizeof(p.tensor_split));
     p.main_gpu            = 0;
     p.split_mode          = 1;
     return p;
+}
+
+void infer_model_default_params_v2(infer_model_params* out_params, uint32_t struct_size) {
+    if (!out_params || struct_size == 0) return;
+    infer_model_params p = make_default_model_params();
+    const size_t copy_sz = std::min<size_t>(struct_size, sizeof(infer_model_params));
+    p.struct_size        = static_cast<uint32_t>(copy_sz);
+    std::memcpy(out_params, &p, copy_sz);
+}
+
+bool infer_get_hardware_info(infer_hw_info* out_info) {
+    if (!out_info || out_info->struct_size == 0) return false;
+    bool reffed = false;
+    try {
+        std::string berr;
+        if (!ref_llama_backend(berr)) {
+            return false;
+        }
+        reffed = true;
+
+        infer_hw_info tmp{};
+        tmp.struct_size = sizeof(infer_hw_info);
+
+        std::string cpu_brand, isa_str;
+        uint32_t isa_flags = INFER_CPU_ISA_NONE;
+        detect_cpu_brand_and_isa(cpu_brand, isa_flags, isa_str);
+        copy_cstr_trunc(tmp.cpu_name, sizeof(tmp.cpu_name), cpu_brand.c_str());
+        tmp.cpu_isa_flags = isa_flags;
+        copy_cstr_trunc(tmp.cpu_isa_str, sizeof(tmp.cpu_isa_str), isa_str.c_str());
+
+        const CpuTopology topo = detect_cpu_topology();
+        tmp.physical_cores  = topo.physical_cores;
+        tmp.perf_cores      = topo.perf_cores;
+        tmp.logical_threads = topo.logical_threads;
+
+        query_system_ram(tmp.ram_total_bytes, tmp.ram_available_bytes);
+
+        tmp.has_cuda             = has_registered_gpu_backend_prefix("CUDA");
+        tmp.has_vulkan           = has_registered_gpu_backend_prefix("Vulkan");
+        tmp.has_metal            = has_registered_gpu_backend_prefix("Metal");
+        tmp.has_opencl           = has_registered_gpu_backend_prefix("OpenCL");
+        tmp.supports_mmap        = llama_supports_mmap();
+        tmp.supports_mlock       = llama_supports_mlock();
+        tmp.supports_gpu_offload = llama_supports_gpu_offload();
+
+        const auto gpus = enumerate_unique_gpu_devices(INFER_BACKEND_AUTO);
+        tmp.gpu_count = static_cast<uint32_t>(gpus.size());
+        if (!gpus.empty()) {
+            struct ggml_backend_dev_props props{};
+            ggml_backend_dev_get_props(gpus[0], &props);
+            const char* gname = (props.description && props.description[0]) ? props.description
+                              : ((props.name && props.name[0]) ? props.name : "GPU");
+            copy_cstr_trunc(tmp.primary_gpu_name, sizeof(tmp.primary_gpu_name), gname);
+            copy_cstr_trunc(tmp.primary_backend, sizeof(tmp.primary_backend), dev_backend_name(gpus[0]));
+
+            size_t dgpu_count = 0;
+            for (ggml_backend_dev_t d : gpus) {
+                if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) dgpu_count++;
+            }
+            for (ggml_backend_dev_t d : gpus) {
+                if (dgpu_count > 0 && ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_GPU) continue;
+                size_t df = 0, dt = 0;
+                ggml_backend_dev_memory(d, &df, &dt);
+                tmp.vram_total_bytes += static_cast<uint64_t>(dt);
+                tmp.vram_free_bytes  += static_cast<uint64_t>(df);
+            }
+        } else {
+            copy_cstr_trunc(tmp.primary_gpu_name, sizeof(tmp.primary_gpu_name), "None");
+            copy_cstr_trunc(tmp.primary_backend, sizeof(tmp.primary_backend), "CPU");
+        }
+
+        const size_t copy_sz = std::min<size_t>(out_info->struct_size, sizeof(infer_hw_info));
+        tmp.struct_size = static_cast<uint32_t>(copy_sz);
+        std::memcpy(out_info, &tmp, copy_sz);
+        unref_llama_backend();
+        return true;
+    } catch (...) {
+        if (reffed) unref_llama_backend();
+        return false;
+    }
+}
+
+bool infer_inspect_gguf(const char* path, const infer_model_params* params, infer_gguf_plan* out_plan) {
+    if (!path || !*path || !out_plan || out_plan->struct_size == 0) return false;
+    bool reffed = false;
+    try {
+        std::string berr;
+        if (!ref_llama_backend(berr)) return false;
+        reffed = true;
+
+        infer_model_params mparams = make_default_model_params();
+        if (params && params->struct_size > 0) {
+            size_t copy_sz = std::min<size_t>(params->struct_size, sizeof(infer_model_params));
+            std::memcpy(&mparams, params, copy_sz);
+            mparams.struct_size = sizeof(infer_model_params);
+        }
+
+        GgufModelMeta meta{};
+        std::string err;
+        if (!inspect_gguf_metadata(path, meta, err)) {
+            infer_gguf_plan fail_plan{};
+            fail_plan.can_load = false;
+            copy_cstr_trunc(fail_plan.reason, sizeof(fail_plan.reason), err.c_str());
+            const size_t copy_sz = std::min<size_t>(out_plan->struct_size, sizeof(infer_gguf_plan));
+            fail_plan.struct_size = static_cast<uint32_t>(copy_sz);
+            std::memcpy(out_plan, &fail_plan, copy_sz);
+            unref_llama_backend();
+            return false;
+        }
+
+        infer_gguf_plan tmp{};
+        compute_gguf_plan_internal(meta, mparams, tmp);
+        const size_t copy_sz = std::min<size_t>(out_plan->struct_size, sizeof(infer_gguf_plan));
+        tmp.struct_size = static_cast<uint32_t>(copy_sz);
+        std::memcpy(out_plan, &tmp, copy_sz);
+        unref_llama_backend();
+        return true;
+    } catch (...) {
+        if (reffed) unref_llama_backend();
+        return false;
+    }
+}
+
+bool infer_recommend_model_params_ex(const char* model_path, infer_profile profile, infer_model_params* out_params) {
+    if (!out_params || out_params->struct_size == 0) return false;
+    try {
+        infer_model_params p = make_default_model_params();
+        p.profile            = static_cast<int32_t>(profile);
+        p.flash_attn_mode    = INFER_FLASH_ATTN_AUTO;
+        p.use_mmap           = true;
+        p.use_mlock          = false;
+        p.allow_ctx_reduction = true;
+        p.allow_gpu_layer_reduction = true;
+
+        switch (profile) {
+            case INFER_PROFILE_MAX_SPEED:
+                p.n_gpu_layers  = -1;
+                p.n_batch       = 2048;
+                p.n_ubatch      = 512;
+                p.kv_type_k     = INFER_KV_TYPE_DEFAULT;
+                p.kv_type_v     = INFER_KV_TYPE_DEFAULT;
+                p.offload_kqv   = 1;
+                break;
+            case INFER_PROFILE_BALANCED:
+                p.n_gpu_layers  = -1;
+                p.n_batch       = 2048;
+                p.n_ubatch      = 512;
+                p.kv_type_k     = INFER_KV_TYPE_DEFAULT;
+                p.kv_type_v     = INFER_KV_TYPE_DEFAULT;
+                p.offload_kqv   = -1;
+                break;
+            case INFER_PROFILE_MAX_MODEL_SIZE:
+                p.n_gpu_layers    = -1;
+                p.n_batch         = 1024;
+                p.n_ubatch        = 256;
+                p.kv_type_k       = INFER_KV_TYPE_DEFAULT;
+                p.kv_type_v       = INFER_KV_TYPE_DEFAULT;
+                p.offload_kqv     = -1;
+                p.moe_cpu_experts = false; // enabled automatically by planner if MoE exceeds VRAM
+                break;
+            case INFER_PROFILE_DEFAULT:
+            default:
+                break;
+        }
+
+        if (model_path && *model_path) {
+            infer_gguf_plan plan{};
+            plan.struct_size = sizeof(infer_gguf_plan);
+            if (infer_inspect_gguf(model_path, &p, &plan)) {
+                p.n_gpu_layers    = plan.recommended_gpu_layers;
+                p.requested_ctx   = plan.recommended_ctx;
+                p.kv_type_k       = plan.recommended_kv_type_k;
+                p.kv_type_v       = plan.recommended_kv_type_v;
+                p.flash_attn      = plan.recommended_flash_attn;
+                p.flash_attn_mode = plan.recommended_flash_attn ? INFER_FLASH_ATTN_AUTO : INFER_FLASH_ATTN_DISABLED;
+                p.moe_cpu_experts = plan.recommended_moe_cpu_experts;
+                if (profile == INFER_PROFILE_MAX_SPEED && plan.fits_full_gpu) {
+                    // Only bump ubatch to 1024 on high-VRAM GPUs (>2 GiB spare headroom);
+                    // 512 is the speed/VRAM sweet spot on 6-8 GiB cards.
+                    infer_hw_info hw{};
+                    hw.struct_size = sizeof(infer_hw_info);
+                    if (infer_get_hardware_info(&hw) &&
+                        hw.vram_free_bytes > plan.est_vram_required_bytes + (2048ULL * 1024ULL * 1024ULL)) {
+                        p.n_ubatch = 1024;
+                    }
+                }
+            }
+        }
+
+        const size_t copy_sz = std::min<size_t>(out_params->struct_size, sizeof(infer_model_params));
+        p.struct_size        = static_cast<uint32_t>(copy_sz);
+        std::memcpy(out_params, &p, copy_sz);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool infer_get_perf_metrics(infer_ctx* ctx, infer_perf_metrics* out_metrics) {
+    if (!ctx || !out_metrics || out_metrics->struct_size == 0 ||
+        ctx->shutting_down.load(std::memory_order_acquire)) {
+        return false;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(ctx->ctx_mutex);
+        infer_perf_metrics tmp{};
+        tmp.struct_size            = sizeof(infer_perf_metrics);
+        tmp.model_load_ms          = ctx->last_model_load_ms;
+        tmp.prompt_eval_ms         = ctx->last_prompt_eval_ms;
+        tmp.eval_ms                = ctx->last_eval_ms;
+        tmp.ttft_ms                = ctx->last_ttft_ms;
+        tmp.total_gen_ms           = ctx->last_total_gen_ms;
+        tmp.prompt_tokens          = ctx->last_prompt_tokens;
+        tmp.eval_tokens            = ctx->last_eval_tokens;
+        tmp.prompt_tps             = (tmp.prompt_eval_ms > 0.0 && tmp.prompt_tokens > 0)
+                                         ? (static_cast<double>(tmp.prompt_tokens) * 1000.0 / tmp.prompt_eval_ms)
+                                         : 0.0;
+        tmp.eval_tps               = (tmp.eval_ms > 0.0 && tmp.eval_tokens > 1)
+                                         ? (static_cast<double>(tmp.eval_tokens - 1) * 1000.0 / tmp.eval_ms)
+                                         : ((tmp.eval_ms > 0.0 && tmp.eval_tokens == 1)
+                                                ? (1000.0 / tmp.eval_ms)
+                                                : 0.0);
+        tmp.kv_tokens_used         = static_cast<uint32_t>(std::max(0, ctx->n_past.load(std::memory_order_relaxed)));
+        tmp.kv_tokens_capacity     = ctx->n_ctx;
+        tmp.kv_cache_bytes_est     = ctx->kv_cache_bytes_est;
+        tmp.process_rss_bytes      = query_process_rss_bytes();
+        tmp.gpu_layers_offloaded   = ctx->loaded_gpu_layers;
+        tmp.total_layers           = ctx->model ? llama_model_n_layer(ctx->model) : 0;
+        tmp.active_n_batch         = ctx->n_batch_active;
+        tmp.active_n_ubatch        = ctx->n_ubatch_active;
+        tmp.active_n_threads       = ctx->n_threads_active;
+        tmp.active_n_threads_batch = ctx->n_threads_batch_active;
+        tmp.flash_attn_active      = ctx->flash_attn_active;
+        copy_cstr_trunc(tmp.backend_name, sizeof(tmp.backend_name), ctx->backend_name.c_str());
+
+        uint64_t tv = 0, fv = 0;
+        query_effective_vram_budget(ctx->loaded_model_params, tv, fv);
+        tmp.vram_total_bytes = tv;
+        tmp.vram_used_bytes  = (tv >= fv) ? (tv - fv) : 0;
+
+        const size_t copy_sz = std::min<size_t>(out_metrics->struct_size, sizeof(infer_perf_metrics));
+        tmp.struct_size = static_cast<uint32_t>(copy_sz);
+        std::memcpy(out_metrics, &tmp, copy_sz);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool infer_set_threads(infer_ctx* ctx, int32_t n_threads, int32_t n_threads_batch) {
+    if (!ctx) return false;
+    GenAcquireGuard gen_guard(ctx);
+    if (!gen_guard.acquired) {
+        ctx->set_error("Cannot update thread counts while context is busy.");
+        return false;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(ctx->ctx_mutex);
+        if (!ctx->lctx || !ctx->model) {
+            ctx->set_error("Model and context must be active to update threads.");
+            return false;
+        }
+        const int32_t model_layers = llama_model_n_layer(ctx->model);
+        const bool has_gpu = (ctx->loaded_gpu_layers != 0) && infer_has_real_gpu(ctx->loaded_model_params.backend_pref);
+        const bool full_gpu = has_gpu && (model_layers > 0) &&
+                              (ctx->loaded_gpu_layers > model_layers || ctx->loaded_gpu_layers < 0);
+
+        const int32_t tg = (n_threads > 0) ? std::min<int32_t>(n_threads, 256) : pick_threads(full_gpu, false);
+        const int32_t tb = (n_threads_batch > 0) ? std::min<int32_t>(n_threads_batch, 256) : pick_threads(full_gpu, true);
+        llama_set_n_threads(ctx->lctx, tg, tb);
+        ctx->n_threads_active       = tg;
+        ctx->n_threads_batch_active = tb;
+        ctx->loaded_model_params.n_threads       = tg;
+        ctx->loaded_model_params.n_threads_batch = tb;
+        return true;
+    } catch (const std::exception& e) {
+        ctx->set_error(e.what());
+        return false;
+    } catch (...) {
+        ctx->set_error("Unknown exception in infer_set_threads.");
+        return false;
+    }
 }
 
 infer_ctx* infer_init_ex(char* err_buf, size_t err_buf_size) {
@@ -2425,7 +4076,7 @@ infer_ctx* infer_init(void) {
         ctx->clear_error();
         free_model_resources_locked(ctx);
         ctx->loaded_model_path.clear();
-        ctx->loaded_model_params = infer_model_default_params();
+        ctx->loaded_model_params = make_default_model_params();
         ctx->loaded_gpu_layers   = 0;
         return true;
     } catch (const std::exception& e) {
@@ -2459,13 +4110,22 @@ bool infer_load_model_ex(infer_ctx* ctx, const char* path, const infer_model_par
         return false;
     }
 
-    infer_model_params mparams = infer_model_default_params();
+    const double t_load_start = monotonic_ms();
+
+    infer_model_params mparams = make_default_model_params();
     size_t copy_sz = std::min<size_t>(params->struct_size, sizeof(infer_model_params));
     std::memcpy(&mparams, params, copy_sz);
     mparams.struct_size = sizeof(infer_model_params);
 
-   
-   double split_weight_sum = 0.0;
+    // Preserve legacy v2.3.0 flash_attn=true behavior seamlessly alongside v2.4.0 flash_attn_mode
+    if (mparams.flash_attn && mparams.flash_attn_mode == INFER_FLASH_ATTN_AUTO) {
+        mparams.flash_attn_mode = INFER_FLASH_ATTN_ENABLED;
+    }
+    if (mparams.backend_pref == INFER_BACKEND_CPU) {
+        mparams.n_gpu_layers = 0;
+    }
+
+    double split_weight_sum = 0.0;
     for (size_t i = 0; i < 128; ++i) {
         if (std::isnan(mparams.tensor_split[i]) || std::isinf(mparams.tensor_split[i]) || mparams.tensor_split[i] < 0.0f) {
             mparams.tensor_split[i] = 0.0f;
@@ -2475,12 +4135,10 @@ bool infer_load_model_ex(infer_ctx* ctx, const char* path, const infer_model_par
 
     // If caller did not set custom tensor_split and both discrete GPU and slow iGPU exist,
     // automatically exclude the iGPU so it never bottlenecks the discrete GPU.
-    // Enumerate deduplicated physical GPU devices so tensor_split indices align with
-    // llama.cpp's deduplicated device list (e.g., when CUDA0 and Vulkan0 expose the same GPU).
-    if (split_weight_sum == 0.0 && mparams.split_mode != 0) {
+    if (split_weight_sum == 0.0 && mparams.split_mode != 0 && mparams.n_gpu_layers != 0) {
         size_t dgpu_count = 0;
         size_t igpu_count = 0;
-        const auto unique_devs = enumerate_unique_gpu_devices();
+        const auto unique_devs = enumerate_unique_gpu_devices(mparams.backend_pref);
         for (ggml_backend_dev_t dev : unique_devs) {
             auto dtype = ggml_backend_dev_type(dev);
             if (dtype == GGML_BACKEND_DEVICE_TYPE_GPU)  dgpu_count++;
@@ -2500,16 +4158,13 @@ bool infer_load_model_ex(infer_ctx* ctx, const char* path, const infer_model_par
             }
         }
     }
-    const bool has_custom_split = (split_weight_sum > 0.0);
-   
-   
 
     if (mparams.requested_ctx != 0 && mparams.requested_ctx < 256) {
         ctx->set_error("Requested context size too small (minimum 256).");
         return false;
     }
 
- try {
+    try {
         std::lock_guard<std::mutex> lock(ctx->ctx_mutex);
         if (ctx->shutting_down.load(std::memory_order_acquire)) {
             ctx->set_error("Cannot load model while context is shutting down.");
@@ -2518,33 +4173,11 @@ bool infer_load_model_ex(infer_ctx* ctx, const char* path, const infer_model_par
         ctx->abort_flag.store(false, std::memory_order_release);
         ctx->clear_error();
 
-        uint64_t model_file_bytes = 0;
-        {
-            ScopedFile mf(open_file_utf8(path, "rb"));
-            if (!mf || !file_size_64(mf.get(), model_file_bytes) || model_file_bytes == 0) {
-                ctx->set_error("Failed to open or read model file from path: " + std::string(path));
-                return false;
-            }
-        }
-
-        // Probe GGUF metadata and tensor sizes on CPU via mmap before touching the active model
-        struct llama_model_params probe_mparams = llama_model_default_params();
-        probe_mparams.n_gpu_layers = 0;
-        probe_mparams.main_gpu     = mparams.main_gpu;
-        probe_mparams.split_mode   = static_cast<enum llama_split_mode>(mparams.split_mode);
-        probe_mparams.tensor_split = has_custom_split ? mparams.tensor_split : nullptr;
-        probe_mparams.progress_callback           = internal_load_progress_cb;
-        probe_mparams.progress_callback_user_data = ctx;
-        apply_model_load_params(probe_mparams, true, false);
-
-        std::unique_ptr<llama_model, decltype(&llama_model_free)> probe_model(
-            llama_model_load_from_file(path, probe_mparams), &llama_model_free);
-        if (!probe_model) {
-            if (internal_abort_cb(ctx)) {
-                ctx->set_error("Model loading aborted.");
-            } else {
-                ctx->set_error("Failed to load model from path: " + std::string(path));
-            }
+        // Single-pass lightweight GGUF header inspection (no weight allocation, eliminates full double-load!)
+        GgufModelMeta gmeta{};
+        std::string inspect_err;
+        if (!inspect_gguf_metadata(path, gmeta, inspect_err)) {
+            ctx->set_error(inspect_err);
             return false;
         }
         if (internal_abort_cb(ctx)) {
@@ -2552,113 +4185,54 @@ bool infer_load_model_ex(infer_ctx* ctx, const char* path, const infer_model_par
             return false;
         }
 
-        const int32_t  actual_layers      = llama_model_n_layer(probe_model.get());
-        const uint64_t total_tensor_bytes = llama_model_size(probe_model.get());
-        const uint64_t total_params       = llama_model_n_params(probe_model.get());
-        const int32_t  n_embd             = llama_model_n_embd(probe_model.get());
-        const struct llama_vocab* pvocab  = llama_model_get_vocab(probe_model.get());
-        const int32_t  n_vocab            = pvocab ? llama_vocab_n_tokens(pvocab) : 0;
-        const uint32_t max_train          = static_cast<uint32_t>(llama_model_n_ctx_train(probe_model.get()));
-
-        if (mparams.requested_ctx > 0 && max_train > 0 && mparams.requested_ctx > max_train && !mparams.allow_ctx_reduction) {
+        if (mparams.requested_ctx > 0 && gmeta.n_ctx_train > 0 &&
+            mparams.requested_ctx > gmeta.n_ctx_train && !mparams.allow_ctx_reduction) {
             ctx->set_error("Requested context size (" + std::to_string(mparams.requested_ctx) +
-                           ") exceeds model training length (" + std::to_string(max_train) + ").");
+                           ") exceeds model training length (" + std::to_string(gmeta.n_ctx_train) + ").");
             return false;
         }
 
-        constexpr uint64_t MIN_KV_CACHE_VRAM_RESERVE = 256ULL * 1024ULL * 1024ULL;
-        const uint64_t effective_model_bytes = (total_tensor_bytes > 0) ? total_tensor_bytes : model_file_bytes;
+        // Verify explicit GPU requirement upfront: never silently fall back to CPU when GPU was explicitly requested
+        const bool explicit_gpu_requested =
+            mparams.strict_gpu ||
+            (mparams.n_gpu_layers > 0 && mparams.n_gpu_layers < 999) ||
+            (mparams.backend_pref != INFER_BACKEND_AUTO && mparams.backend_pref != INFER_BACKEND_CPU);
+        const auto selected_gpu_devs = (mparams.n_gpu_layers != 0 && mparams.backend_pref != INFER_BACKEND_CPU)
+            ? enumerate_unique_gpu_devices(mparams.backend_pref)
+            : std::vector<ggml_backend_dev_t>{};
 
-        auto query_usable_vram = [&]() -> uint64_t {
-            uint64_t usable_sum = 0;
-            uint64_t split_bounded_usable = UINT64_MAX;
-            double active_dev_weight_sum = 0.0;
-            size_t gpu_idx = 0;
-            const auto unique_devs = enumerate_unique_gpu_devices();
+        if (explicit_gpu_requested && selected_gpu_devs.empty()) {
+            ctx->set_error("GPU acceleration explicitly requested (n_gpu_layers=" +
+                           std::to_string(mparams.n_gpu_layers) + "), but no compatible GPU backend/device is available.");
+            return false;
+        }
 
-            std::vector<uint64_t> dev_avails;
-            dev_avails.reserve(unique_devs.size());
-            for (ggml_backend_dev_t dev : unique_devs) {
-                size_t df = 0, dt = 0;
-                ggml_backend_dev_memory(dev, &df, &dt);
-                const uint64_t reserve = compute_gpu_compute_headroom(static_cast<uint64_t>(dt)) + MIN_KV_CACHE_VRAM_RESERVE;
-                uint64_t dev_avail = (static_cast<uint64_t>(df) > reserve)
-                                         ? (static_cast<uint64_t>(df) - reserve)
-                                         : 0;
-                dev_avails.push_back(dev_avail);
-                if (gpu_idx < 128 && mparams.tensor_split[gpu_idx] > 0.0f) {
-                    active_dev_weight_sum += static_cast<double>(mparams.tensor_split[gpu_idx]);
-                }
-                gpu_idx++;
-            }
-
-            if (dev_avails.empty()) return 0;
-
-            if (mparams.split_mode == 0) {
-                if (mparams.main_gpu >= 0 && static_cast<size_t>(mparams.main_gpu) < dev_avails.size()) {
-                    return dev_avails[static_cast<size_t>(mparams.main_gpu)];
-                }
-                return dev_avails[0];
-            }
-
-            if (has_custom_split && active_dev_weight_sum > 0.0) {
-                for (size_t idx = 0; idx < dev_avails.size() && idx < 128; ++idx) {
-                    double w = static_cast<double>(mparams.tensor_split[idx]);
-                    if (w > 0.0) {
-                        double ratio = w / active_dev_weight_sum;
-                        uint64_t dev_cap = static_cast<uint64_t>(static_cast<double>(dev_avails[idx]) / ratio);
-                        split_bounded_usable = std::min<uint64_t>(split_bounded_usable, dev_cap);
-                        usable_sum += dev_avails[idx];
-                    }
-                }
-                return std::min<uint64_t>(usable_sum, split_bounded_usable);
-            }
-
-            for (uint64_t a : dev_avails) {
-                usable_sum += a;
-            }
-            return usable_sum;
-        };
-
-        const bool auto_layers = (mparams.n_gpu_layers < 0 || mparams.n_gpu_layers >= 999);
-
-        auto compute_target_gpu_layers = [&](uint64_t usable_vram) -> int32_t {
-            if (mparams.n_gpu_layers == 0 || actual_layers <= 0 || usable_vram == 0) {
-                return 0;
-            }
-
-            uint64_t embd_bytes = 0;
-            if (total_params > 0 && n_vocab > 0 && n_embd > 0) {
-                double bytes_per_param = static_cast<double>(effective_model_bytes) / static_cast<double>(total_params);
-                uint64_t est_embd = static_cast<uint64_t>(static_cast<double>(n_vocab) * static_cast<double>(n_embd) * bytes_per_param);
-                embd_bytes = std::min<uint64_t>(effective_model_bytes / 4, est_embd);
-            }
-
-            const uint64_t repeating_layer_bytes = (effective_model_bytes > embd_bytes)
-                                                       ? (effective_model_bytes - embd_bytes)
-                                                       : effective_model_bytes;
-            const uint64_t bytes_per_layer = std::max<uint64_t>(1, repeating_layer_bytes / static_cast<uint64_t>(actual_layers));
-
-            int32_t max_fit_layers = 0;
-            if (usable_vram >= effective_model_bytes) {
-                max_fit_layers = actual_layers + 1;
-            } else if (usable_vram >= bytes_per_layer) {
-                max_fit_layers = static_cast<int32_t>(std::min<uint64_t>(static_cast<uint64_t>(actual_layers), usable_vram / bytes_per_layer));
-            }
-
-            return auto_layers ? max_fit_layers : std::min<int32_t>(mparams.n_gpu_layers, max_fit_layers);
-        };
+        // Prepare optional explicit device list when a specific backend was prioritized/selected
+        std::vector<ggml_backend_dev_t> device_list;
+        if (!selected_gpu_devs.empty()) {
+            device_list = selected_gpu_devs;
+            device_list.push_back(nullptr);
+        }
 
         auto build_model_and_context = [&](const char* load_path,
-                                           const infer_model_params& lp,
-                                           int32_t gpu_layers,
-                                           std::unique_ptr<llama_model, decltype(&llama_model_free)> reusable_cpu_model,
+                                           const infer_model_params& lp_in,
+                                           const GgufModelMeta& meta_ref,
+                                           int32_t initial_gpu_layers,
                                            std::unique_ptr<llama_model, decltype(&llama_model_free)>& out_model,
                                            std::unique_ptr<llama_context, decltype(&llama_free)>& out_lctx,
                                            UniqueSampler& out_sampler,
                                            struct llama_sampler*& out_pen,
                                            uint32_t& out_n_ctx,
+                                           int32_t& out_actual_gpu_layers,
+                                           uint32_t& out_n_batch,
+                                           uint32_t& out_n_ubatch,
+                                           int32_t& out_n_threads,
+                                           int32_t& out_n_threads_batch,
+                                           bool& out_fa_active,
+                                           uint64_t& out_kv_bytes,
+                                           std::string& out_backend_name,
                                            std::string& err_msg) -> bool {
+            infer_model_params lp = lp_in;
             bool lp_has_split = false;
             for (size_t i = 0; i < 128; ++i) {
                 if (lp.tensor_split[i] > 0.0f) {
@@ -2672,123 +4246,227 @@ bool infer_load_model_ex(infer_ctx* ctx, const char* path, const infer_model_par
                 return false;
             }
 
-            struct llama_model_params llama_mparams = llama_model_default_params();
-            llama_mparams.n_gpu_layers = gpu_layers;
-            llama_mparams.main_gpu     = lp.main_gpu;
-            llama_mparams.split_mode   = static_cast<enum llama_split_mode>(lp.split_mode);
-            llama_mparams.tensor_split = lp_has_split ? lp.tensor_split : nullptr;
-            llama_mparams.progress_callback           = internal_load_progress_cb;
-            llama_mparams.progress_callback_user_data = ctx;
-            apply_model_load_params(llama_mparams, lp.use_mmap, lp.use_mlock);
-
-            if (reusable_cpu_model && gpu_layers == 0 && lp.use_mmap && !lp.use_mlock) {
-                out_model = std::move(reusable_cpu_model);
-            } else {
-                reusable_cpu_model.reset();
-                out_model.reset(llama_model_load_from_file(load_path, llama_mparams));
+            // Prepare optional MoE CPU expert tensor buffer overrides
+            std::vector<struct llama_model_tensor_buft_override> buft_overrides;
+            if (lp.moe_cpu_experts && meta_ref.n_expert > 1 && meta_ref.moe_expert_bytes > 0) {
+                ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
+                if (cpu_buft) {
+                    buft_overrides.push_back({ "blk\\.[0-9]+\\.ffn_(up|down|gate|gate_up)_exps\\..*", cpu_buft });
+                    buft_overrides.push_back({ nullptr, nullptr });
+                }
             }
 
-            if (!out_model) {
-                err_msg = internal_abort_cb(ctx)
-                              ? "Model loading aborted."
-                              : ("Failed to load model from path: " + std::string(load_path));
-                return false;
-            }
-            if (internal_abort_cb(ctx)) {
-                err_msg = "Model loading aborted.";
-                return false;
-            }
+            const bool can_step_down_gpu = lp.allow_gpu_layer_reduction &&
+                                           (lp.n_gpu_layers < 0 || lp.n_gpu_layers >= 999 || lp.profile == INFER_PROFILE_MAX_MODEL_SIZE);
+            const int32_t min_gpu_layers = lp.strict_gpu ? 1 : 0;
+            int32_t try_gpu_layers = initial_gpu_layers;
 
             const enum ggml_type tk = map_kv_type(lp.kv_type_k);
             const enum ggml_type tv = map_kv_type(lp.kv_type_v);
-
-            uint32_t safe_ctx = calculate_safe_n_ctx(
-                out_model.get(), lp.requested_ctx, llama_mparams.n_gpu_layers, tk, tv);
-
-            if (lp.requested_ctx > 0 && safe_ctx < lp.requested_ctx && !lp.allow_ctx_reduction) {
-                err_msg = "Requested context size (" + std::to_string(lp.requested_ctx) +
-                          ") exceeds model training length or available memory budget (" +
-                          std::to_string(safe_ctx) + ").";
-                return false;
+            int32_t resolved_fa_mode = lp.flash_attn_mode;
+            if (lp.flash_attn && resolved_fa_mode == INFER_FLASH_ATTN_AUTO) {
+                resolved_fa_mode = INFER_FLASH_ATTN_ENABLED;
+            }
+            if ((tv == GGML_TYPE_Q8_0 || tv == GGML_TYPE_Q4_0) && resolved_fa_mode == INFER_FLASH_ATTN_DISABLED) {
+                resolved_fa_mode = INFER_FLASH_ATTN_AUTO;
             }
 
-            if (safe_ctx < 256) {
-                err_msg = "Context size too small (minimum 256).";
-                return false;
-            }
+            const bool single_output_logits = !meta_ref.is_encoder_only;
 
-            
-			
-			const int32_t model_layers  = llama_model_n_layer(out_model.get());
-            const bool has_gpu          = (llama_mparams.n_gpu_layers != 0) && infer_has_real_gpu();
-            const bool full_gpu_offload = has_gpu && (model_layers > 0) && (llama_mparams.n_gpu_layers >= model_layers);
-            const int32_t threads_gen   = pick_threads(full_gpu_offload, false);
-            const int32_t threads_batch = pick_threads(full_gpu_offload, true);
-
-            uint32_t candidate_ctx = safe_ctx;
-            while (candidate_ctx >= 256) {
+            for (int attempt = 0; attempt < 6; ++attempt) {
                 if (internal_abort_cb(ctx)) {
                     err_msg = "Model loading aborted.";
                     return false;
                 }
-                struct llama_context_params ctx_params = llama_context_default_params();
-                ctx_params.n_ctx           = candidate_ctx;
-                ctx_params.n_batch         = std::min<uint32_t>(candidate_ctx, DEFAULT_BATCH_CAP);
-                ctx_params.n_seq_max       = 1;
-                ctx_params.kv_unified      = true;
-                ctx_params.type_k          = tk;
-                ctx_params.type_v          = tv;
-                ctx_params.n_threads       = threads_gen;
-                ctx_params.n_threads_batch = threads_batch;
-                apply_flash_attn_param(ctx_params, lp.flash_attn);
 
-                out_lctx.reset(llama_init_from_model(out_model.get(), ctx_params));
-                if (out_lctx) {
-                    break;
+                out_sampler.reset();
+                out_lctx.reset();
+                out_model.reset();
+
+                struct llama_model_params llama_mparams = llama_model_default_params();
+                llama_mparams.n_gpu_layers = try_gpu_layers;
+                llama_mparams.main_gpu     = lp.main_gpu;
+                llama_mparams.split_mode   = static_cast<enum llama_split_mode>(lp.split_mode);
+                llama_mparams.tensor_split = lp_has_split ? lp.tensor_split : nullptr;
+                llama_mparams.progress_callback           = internal_load_progress_cb;
+                llama_mparams.progress_callback_user_data = ctx;
+                apply_model_load_params(llama_mparams, lp.use_mmap, lp.use_mlock);
+
+                if constexpr (has_tensor_buft_overrides<struct llama_model_params>::value) {
+                    if (!buft_overrides.empty()) {
+                        llama_mparams.tensor_buft_overrides = buft_overrides.data();
+                    }
                 }
-                if (lp.requested_ctx > 0 && !lp.allow_ctx_reduction) {
-                    break;
+                if constexpr (has_model_devices<struct llama_model_params>::value) {
+                    if (try_gpu_layers != 0 && !device_list.empty()) {
+                        llama_mparams.devices = device_list.data();
+                    }
                 }
-                if (candidate_ctx == 256) {
-                    break;
+
+                out_model.reset(llama_model_load_from_file(load_path, llama_mparams));
+                if (!out_model) {
+                    if (internal_abort_cb(ctx)) {
+                        err_msg = "Model loading aborted.";
+                        return false;
+                    }
+                    if (can_step_down_gpu && try_gpu_layers > min_gpu_layers) {
+                        const int32_t step = std::max<int32_t>(2, try_gpu_layers / 5);
+                        try_gpu_layers = std::max<int32_t>(min_gpu_layers, try_gpu_layers - step);
+                        continue;
+                    }
+                    err_msg = "Failed to load model from path (possible VRAM/RAM exhaustion): " + std::string(load_path);
+                    return false;
                 }
-                candidate_ctx = std::max<uint32_t>(256, candidate_ctx / 2);
+                if (internal_abort_cb(ctx)) {
+                    err_msg = "Model loading aborted.";
+                    return false;
+                }
+
+                uint32_t safe_ctx = calculate_safe_n_ctx(
+                    out_model.get(), lp.requested_ctx, try_gpu_layers, tk, tv, &lp);
+
+                if (lp.requested_ctx > 0 && safe_ctx < lp.requested_ctx && !lp.allow_ctx_reduction) {
+                    if (can_step_down_gpu && try_gpu_layers > min_gpu_layers) {
+                        const int32_t step = std::max<int32_t>(2, try_gpu_layers / 6);
+                        try_gpu_layers = std::max<int32_t>(min_gpu_layers, try_gpu_layers - step);
+                        continue;
+                    }
+                    err_msg = "Requested context size (" + std::to_string(lp.requested_ctx) +
+                              ") exceeds model training length or available memory budget (" +
+                              std::to_string(safe_ctx) + ").";
+                    return false;
+                }
+
+                if (safe_ctx < 256) {
+                    if (can_step_down_gpu && try_gpu_layers > min_gpu_layers) {
+                        const int32_t step = std::max<int32_t>(2, try_gpu_layers / 5);
+                        try_gpu_layers = std::max<int32_t>(min_gpu_layers, try_gpu_layers - step);
+                        continue;
+                    }
+                    err_msg = "Context size too small (minimum 256) after memory budgeting.";
+                    return false;
+                }
+
+                const int32_t model_layers  = llama_model_n_layer(out_model.get());
+                const bool has_gpu          = (try_gpu_layers != 0) && !selected_gpu_devs.empty();
+                // Full GPU offload means ALL transformer blocks PLUS output.weight (n_layer + 1) are on GPU
+                const bool full_gpu_offload = has_gpu && (model_layers > 0) &&
+                                              (try_gpu_layers > model_layers || try_gpu_layers < 0);
+                const int32_t threads_gen   = (lp.n_threads > 0)
+                                                  ? std::min<int32_t>(lp.n_threads, 256)
+                                                  : pick_threads(full_gpu_offload, false);
+                const int32_t threads_batch = (lp.n_threads_batch > 0)
+                                                  ? std::min<int32_t>(lp.n_threads_batch, 256)
+                                                  : pick_threads(full_gpu_offload, true);
+
+                const uint32_t desired_batch  = (lp.n_batch > 0)  ? lp.n_batch  : DEFAULT_BATCH_CAP;
+                const uint32_t desired_ubatch = (lp.n_ubatch > 0) ? lp.n_ubatch : DEFAULT_UBATCH_CAP;
+
+                uint32_t candidate_ctx = safe_ctx;
+                while (candidate_ctx >= 256) {
+                    if (internal_abort_cb(ctx)) {
+                        err_msg = "Model loading aborted.";
+                        return false;
+                    }
+                    struct llama_context_params ctx_params = llama_context_default_params();
+                    ctx_params.n_ctx           = candidate_ctx;
+                    ctx_params.n_batch         = std::min<uint32_t>(candidate_ctx, desired_batch);
+                    ctx_params.n_ubatch        = std::min<uint32_t>(ctx_params.n_batch, desired_ubatch);
+                    ctx_params.n_seq_max       = 1;
+                    ctx_params.kv_unified      = true;
+                    ctx_params.type_k          = tk;
+                    ctx_params.type_v          = tv;
+                    ctx_params.n_threads       = threads_gen;
+                    ctx_params.n_threads_batch = threads_batch;
+                    ctx_params.offload_kqv     = (lp.offload_kqv != 0);
+                    ctx_params.no_perf         = !lp.enable_perf;
+                    apply_flash_attn_mode_param(ctx_params, resolved_fa_mode);
+                    // Decoder-only models only read 1 output logit per decode; setting n_outputs_max=1
+                    // avoids reserving n_ubatch * n_vocab * 4 bytes (~311+ MiB on Qwen2.5!) in compute VRAM.
+                    if (single_output_logits) {
+                        apply_n_outputs_max_param(ctx_params, 1u);
+                    }
+
+                    out_lctx.reset(llama_init_from_model(out_model.get(), ctx_params));
+                    if (out_lctx) {
+                        break;
+                    }
+                    if (lp.requested_ctx > 0 && !lp.allow_ctx_reduction) {
+                        break;
+                    }
+                    if (candidate_ctx == 256) {
+                        break;
+                    }
+                    candidate_ctx = std::max<uint32_t>(256u, candidate_ctx / 2);
+                }
+
+                if (!out_lctx) {
+                    if (can_step_down_gpu && try_gpu_layers > min_gpu_layers) {
+                        const int32_t step = std::max<int32_t>(2, try_gpu_layers / 5);
+                        try_gpu_layers = std::max<int32_t>(min_gpu_layers, try_gpu_layers - step);
+                        continue;
+                    }
+                    err_msg = "Failed to initialize llama_context (insufficient VRAM/RAM for KV cache or compute buffers).";
+                    return false;
+                }
+
+                llama_set_abort_callback(out_lctx.get(), internal_abort_cb, ctx);
+
+                out_n_ctx = llama_n_ctx_seq(out_lctx.get());
+                if (lp.requested_ctx > 0 && out_n_ctx < lp.requested_ctx && !lp.allow_ctx_reduction) {
+                    err_msg = "Allocated context size (" + std::to_string(out_n_ctx) +
+                              ") is smaller than explicitly requested size (" +
+                              std::to_string(lp.requested_ctx) + ").";
+                    return false;
+                }
+
+                out_pen = nullptr;
+                out_sampler = create_sampler(
+                    ctx->sampler_params, out_model.get(), out_n_ctx, ctx->grammar_gbnf, err_msg, &out_pen);
+                if (!out_sampler) {
+                    return false;
+                }
+
+                out_actual_gpu_layers = (try_gpu_layers < 0)
+                                            ? (model_layers + 1)
+                                            : std::min<int32_t>(try_gpu_layers, model_layers + 1);
+                out_n_batch           = llama_n_batch(out_lctx.get());
+                out_n_ubatch          = llama_n_ubatch(out_lctx.get());
+                out_n_threads         = threads_gen;
+                out_n_threads_batch   = threads_batch;
+                out_fa_active         = (resolved_fa_mode != INFER_FLASH_ATTN_DISABLED);
+                out_backend_name      = (out_actual_gpu_layers > 0 && !selected_gpu_devs.empty())
+                                            ? std::string(dev_backend_name(selected_gpu_devs[0]))
+                                            : std::string("CPU");
+
+                const uint64_t bpt = calc_kv_bytes_per_layer_token(
+                    meta_ref.n_head_kv, meta_ref.head_dim_k, meta_ref.head_dim_v, tk, tv);
+                out_kv_bytes = static_cast<uint64_t>(out_n_ctx) * bpt * static_cast<uint64_t>(std::max<int32_t>(0, model_layers));
+                return true;
             }
 
-            if (!out_lctx) {
-                err_msg = "Failed to initialize llama_context for requested context size.";
-                return false;
-            }
-
-            llama_set_abort_callback(out_lctx.get(), internal_abort_cb, ctx);
-			
-			
-			
-
-            out_n_ctx = llama_n_ctx_seq(out_lctx.get());
-            if (lp.requested_ctx > 0 && out_n_ctx < lp.requested_ctx && !lp.allow_ctx_reduction) {
-                err_msg = "Allocated context size (" + std::to_string(out_n_ctx) +
-                          ") is smaller than explicitly requested size (" +
-                          std::to_string(lp.requested_ctx) + ").";
-                return false;
-            }
-
-            out_pen = nullptr;
-            out_sampler = create_sampler(
-                ctx->sampler_params, out_model.get(), out_n_ctx, ctx->grammar_gbnf, err_msg, &out_pen);
-            if (!out_sampler) {
-                return false;
-            }
-
-            return true;
+            err_msg = "Exhausted GPU layer fallback retries during model initialization.";
+            return false;
         };
 
-        std::unique_ptr<llama_model, decltype(&llama_model_free)> new_model(nullptr, &llama_model_free);
-        std::unique_ptr<llama_context, decltype(&llama_free)> new_lctx(nullptr, &llama_free);
-        UniqueSampler new_sampler(nullptr, &llama_sampler_free);
-        struct llama_sampler* new_pen = nullptr;
-        uint32_t new_n_ctx = 0;
-        std::string load_err;
+        // Plan optimal placement against current free VRAM/RAM
+        infer_gguf_plan plan{};
+        compute_gguf_plan_internal(gmeta, mparams, plan);
+
+        // Apply profile-selected KV/FA/MoE recommendations if caller left them at default
+        infer_model_params effective_mparams = mparams;
+        if (effective_mparams.profile != INFER_PROFILE_DEFAULT) {
+            if (effective_mparams.kv_type_k == INFER_KV_TYPE_DEFAULT) effective_mparams.kv_type_k = plan.recommended_kv_type_k;
+            if (effective_mparams.kv_type_v == INFER_KV_TYPE_DEFAULT) effective_mparams.kv_type_v = plan.recommended_kv_type_v;
+            if (plan.recommended_moe_cpu_experts) effective_mparams.moe_cpu_experts = true;
+            if (effective_mparams.requested_ctx == 0) effective_mparams.requested_ctx = plan.recommended_ctx;
+            if (effective_mparams.n_batch == 0) {
+                effective_mparams.n_batch = (effective_mparams.profile == INFER_PROFILE_MAX_MODEL_SIZE) ? 1024u : 2048u;
+            }
+            if (effective_mparams.n_ubatch == 0) {
+                effective_mparams.n_ubatch = (effective_mparams.profile == INFER_PROFILE_MAX_MODEL_SIZE) ? 256u : 512u;
+            }
+        }
 
         const bool had_old_model = (ctx->model != nullptr);
         const std::string backup_path = ctx->loaded_model_path;
@@ -2796,61 +4474,96 @@ bool infer_load_model_ex(infer_ctx* ctx, const char* path, const infer_model_par
         const int32_t backup_gpu_layers = ctx->loaded_gpu_layers;
         const std::string backup_chat_tmpl = ctx->custom_chat_template;
 
-        uint64_t current_usable_vram = query_usable_vram();
-        int32_t target_gpu_layers = compute_target_gpu_layers(current_usable_vram);
+        if (!had_old_model && !plan.can_load) {
+            ctx->set_error(plan.reason);
+            return false;
+        }
 
-        bool needs_teardown_for_vram = had_old_model && (mparams.n_gpu_layers != 0) &&
-                                       (current_usable_vram < effective_model_bytes);
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> new_model(nullptr, &llama_model_free);
+        std::unique_ptr<llama_context, decltype(&llama_free)> new_lctx(nullptr, &llama_free);
+        UniqueSampler new_sampler(nullptr, &llama_sampler_free);
+        struct llama_sampler* new_pen = nullptr;
+        uint32_t new_n_ctx = 0;
+        int32_t  actual_gpu_layers = 0;
+        uint32_t active_batch = 0, active_ubatch = 0;
+        int32_t  active_tg = 0, active_tb = 0;
+        bool     active_fa = false;
+        uint64_t active_kv_bytes = 0;
+        std::string active_backend = "CPU";
+        std::string load_err;
+
+        int32_t target_gpu_layers = plan.recommended_gpu_layers;
+        bool needs_teardown_for_vram = had_old_model && (effective_mparams.n_gpu_layers != 0) && !plan.fits_full_gpu;
 
         bool loaded_ok = false;
-        if (!needs_teardown_for_vram) {
+        if (!needs_teardown_for_vram && plan.can_load) {
             loaded_ok = build_model_and_context(
-                path, mparams, target_gpu_layers, std::move(probe_model),
-                new_model, new_lctx, new_sampler, new_pen, new_n_ctx, load_err);
+                path, effective_mparams, gmeta, target_gpu_layers,
+                new_model, new_lctx, new_sampler, new_pen, new_n_ctx,
+                actual_gpu_layers, active_batch, active_ubatch,
+                active_tg, active_tb, active_fa, active_kv_bytes, active_backend, load_err);
         }
 
         if (!loaded_ok && had_old_model && !internal_abort_cb(ctx)) {
-            probe_model.reset();
             new_sampler.reset();
             new_lctx.reset();
             new_model.reset();
 
             free_model_resources_locked(ctx);
 
-            current_usable_vram = query_usable_vram();
-            target_gpu_layers = compute_target_gpu_layers(current_usable_vram);
-
-            std::unique_ptr<llama_model, decltype(&llama_model_free)> empty_probe(nullptr, &llama_model_free);
-            loaded_ok = build_model_and_context(
-                path, mparams, target_gpu_layers, std::move(empty_probe),
-                new_model, new_lctx, new_sampler, new_pen, new_n_ctx, load_err);
+            compute_gguf_plan_internal(gmeta, effective_mparams, plan);
+            if (!plan.can_load) {
+                load_err = plan.reason;
+            } else {
+                target_gpu_layers = plan.recommended_gpu_layers;
+                loaded_ok = build_model_and_context(
+                    path, effective_mparams, gmeta, target_gpu_layers,
+                    new_model, new_lctx, new_sampler, new_pen, new_n_ctx,
+                    actual_gpu_layers, active_batch, active_ubatch,
+                    active_tg, active_tb, active_fa, active_kv_bytes, active_backend, load_err);
+            }
 
             if (!loaded_ok && !backup_path.empty() && !internal_abort_cb(ctx)) {
-                std::unique_ptr<llama_model, decltype(&llama_model_free)> r_model(nullptr, &llama_model_free);
-                std::unique_ptr<llama_context, decltype(&llama_free)> r_lctx(nullptr, &llama_free);
-                UniqueSampler r_sampler(nullptr, &llama_sampler_free);
-                struct llama_sampler* r_pen = nullptr;
-                uint32_t r_n_ctx = 0;
-                std::string restore_err;
-                std::unique_ptr<llama_model, decltype(&llama_model_free)> empty_restore_probe(nullptr, &llama_model_free);
+                GgufModelMeta rmeta{};
+                std::string rerr;
+                if (inspect_gguf_metadata(backup_path.c_str(), rmeta, rerr)) {
+                    std::unique_ptr<llama_model, decltype(&llama_model_free)> r_model(nullptr, &llama_model_free);
+                    std::unique_ptr<llama_context, decltype(&llama_free)> r_lctx(nullptr, &llama_free);
+                    UniqueSampler r_sampler(nullptr, &llama_sampler_free);
+                    struct llama_sampler* r_pen = nullptr;
+                    uint32_t r_n_ctx = 0, r_b = 0, r_ub = 0;
+                    int32_t  r_ngl = 0, r_tg = 0, r_tb = 0;
+                    bool     r_fa = false;
+                    uint64_t r_kv = 0;
+                    std::string r_be = "CPU", restore_err;
 
-                if (build_model_and_context(
-                        backup_path.c_str(), backup_params, backup_gpu_layers, std::move(empty_restore_probe),
-                        r_model, r_lctx, r_sampler, r_pen, r_n_ctx, restore_err)) {
-                    auto r_specials = collect_special_texts(llama_model_get_vocab(r_model.get()));
-                    SpecialTokenLookup r_lookup;
-                    r_lookup.build(r_specials);
-                    ctx->model                = r_model.release();
-                    ctx->lctx                 = r_lctx.release();
-                    ctx->sampler              = r_sampler.release();
-                    ctx->penalty_smpl         = r_pen;
-                    ctx->special_lookup       = std::move(r_lookup);
-                    ctx->model_fingerprint    = compute_model_fingerprint(ctx->model);
-                    ctx->n_ctx                = r_n_ctx;
-                    ctx->loaded_model_path    = backup_path;
-                    ctx->loaded_model_params  = backup_params;
-                    ctx->loaded_gpu_layers    = backup_gpu_layers;
-                    ctx->custom_chat_template = backup_chat_tmpl;
+                    if (build_model_and_context(
+                            backup_path.c_str(), backup_params, rmeta, backup_gpu_layers,
+                            r_model, r_lctx, r_sampler, r_pen, r_n_ctx,
+                            r_ngl, r_b, r_ub, r_tg, r_tb, r_fa, r_kv, r_be, restore_err)) {
+                        auto r_specials = collect_special_texts(llama_model_get_vocab(r_model.get()));
+                        SpecialTokenLookup r_lookup;
+                        r_lookup.build(r_specials);
+                        ctx->model                  = r_model.release();
+                        ctx->lctx                   = r_lctx.release();
+                        ctx->sampler                = r_sampler.release();
+                        ctx->penalty_smpl           = r_pen;
+                        ctx->special_lookup         = std::move(r_lookup);
+                        ctx->model_fingerprint      = compute_model_fingerprint(ctx->model);
+                        ctx->n_ctx                  = r_n_ctx;
+                        ctx->loaded_model_path      = backup_path;
+                        ctx->loaded_model_params    = backup_params;
+                        ctx->loaded_gpu_layers      = r_ngl;
+                        ctx->n_batch_active         = r_b;
+                        ctx->n_ubatch_active        = r_ub;
+                        ctx->n_threads_active       = r_tg;
+                        ctx->n_threads_batch_active = r_tb;
+                        ctx->flash_attn_active      = r_fa;
+                        ctx->model_size_bytes       = llama_model_size(ctx->model);
+                        ctx->kv_cache_bytes_est     = r_kv;
+                        ctx->backend_name           = r_be;
+                        ctx->custom_chat_template   = backup_chat_tmpl;
+                    }
                 }
             }
         }
@@ -2867,22 +4580,37 @@ bool infer_load_model_ex(infer_ctx* ctx, const char* path, const infer_model_par
         SpecialTokenLookup new_lookup;
         new_lookup.build(specials);
         const uint64_t new_fingerprint = compute_model_fingerprint(new_model.get());
+        const uint64_t model_bytes     = llama_model_size(new_model.get());
 
         free_model_resources_locked(ctx);
 
-        ctx->model               = new_model.release();
-        ctx->lctx                = new_lctx.release();
-        ctx->sampler             = new_sampler.release();
-        ctx->penalty_smpl        = new_pen;
-        ctx->special_lookup      = std::move(new_lookup);
-        ctx->model_fingerprint   = new_fingerprint;
-        ctx->n_ctx               = new_n_ctx;
+        ctx->model                  = new_model.release();
+        ctx->lctx                   = new_lctx.release();
+        ctx->sampler                = new_sampler.release();
+        ctx->penalty_smpl           = new_pen;
+        ctx->special_lookup         = std::move(new_lookup);
+        ctx->model_fingerprint      = new_fingerprint;
+        ctx->n_ctx                  = new_n_ctx;
         ctx->n_past.store(0, std::memory_order_relaxed);
-        ctx->n_keep              = 0;
-        ctx->loaded_model_path   = path;
-        ctx->loaded_model_params = mparams;
+        ctx->n_keep                 = 0;
+        ctx->kv_shifted             = false;
+        ctx->loaded_model_path      = path;
+        ctx->loaded_model_params    = effective_mparams;
         ctx->loaded_model_params.chat_template = nullptr;
-        ctx->loaded_gpu_layers   = target_gpu_layers;
+        ctx->loaded_gpu_layers      = actual_gpu_layers;
+        ctx->n_batch_active         = active_batch;
+        ctx->n_ubatch_active        = active_ubatch;
+        ctx->n_threads_active       = active_tg;
+        ctx->n_threads_batch_active = active_tb;
+        ctx->flash_attn_active      = active_fa;
+        ctx->model_size_bytes       = model_bytes;
+        ctx->kv_cache_bytes_est     = active_kv_bytes;
+        ctx->backend_name           = active_backend;
+        ctx->last_model_load_ms     = monotonic_ms() - t_load_start;
+
+        // Pre-allocate reusable batch once at load time (zero per-turn allocation during inference)
+        (void)ensure_reusable_batch(ctx, static_cast<int32_t>(std::max<uint32_t>(1u, active_batch)));
+
         if (mparams.chat_template) {
             ctx->custom_chat_template = mparams.chat_template;
         } else {
@@ -2903,7 +4631,7 @@ bool infer_load_model_ex(infer_ctx* ctx, const char* path, const infer_model_par
 
 
 bool infer_load_model(infer_ctx* ctx, const char* path, uint32_t requested_ctx) {
-    infer_model_params params = infer_model_default_params();
+    infer_model_params params = make_default_model_params();
     params.requested_ctx       = requested_ctx;
     params.allow_ctx_reduction = (requested_ctx == 0);
     return infer_load_model_ex(ctx, path, &params);
@@ -2994,17 +4722,25 @@ bool infer_set_chat_template(infer_ctx* ctx, const char* custom_template) {
 
         const struct llama_vocab* vocab = llama_model_get_vocab(ctx->model);
         infer_model_info tmp{};
-        tmp.struct_size  = sizeof(infer_model_info);
-        tmp.n_ctx_train  = static_cast<uint32_t>(llama_model_n_ctx_train(ctx->model));
-        tmp.n_embd       = static_cast<uint32_t>(llama_model_n_embd(ctx->model));
-        tmp.n_layer      = static_cast<uint32_t>(llama_model_n_layer(ctx->model));
-        tmp.n_head       = static_cast<uint32_t>(llama_model_n_head(ctx->model));
-        tmp.vocab_size   = vocab ? static_cast<uint32_t>(llama_vocab_n_tokens(vocab)) : 0;
-        tmp.n_ctx_active = ctx->n_ctx;
+        tmp.struct_size         = sizeof(infer_model_info);
+        tmp.n_ctx_train         = static_cast<uint32_t>(llama_model_n_ctx_train(ctx->model));
+        tmp.n_embd              = static_cast<uint32_t>(llama_model_n_embd(ctx->model));
+        tmp.n_layer             = static_cast<uint32_t>(llama_model_n_layer(ctx->model));
+        tmp.n_head              = static_cast<uint32_t>(llama_model_n_head(ctx->model));
+        tmp.vocab_size          = vocab ? static_cast<uint32_t>(llama_vocab_n_tokens(vocab)) : 0;
+        tmp.n_ctx_active        = ctx->n_ctx;
+        tmp.n_gpu_layers_active = ctx->loaded_gpu_layers;
+        tmp.n_batch_active      = ctx->n_batch_active;
+        tmp.n_ubatch_active     = ctx->n_ubatch_active;
+        tmp.model_size_bytes    = ctx->model_size_bytes;
+        tmp.kv_cache_bytes_est  = ctx->kv_cache_bytes_est;
+        tmp.flash_attn_active   = ctx->flash_attn_active;
+        copy_cstr_trunc(tmp.backend_name, sizeof(tmp.backend_name), ctx->backend_name.c_str());
 
         llama_model_desc(ctx->model, tmp.description, sizeof(tmp.description));
 
         size_t copy_sz = std::min<size_t>(out_info->struct_size, sizeof(infer_model_info));
+        tmp.struct_size = static_cast<uint32_t>(copy_sz);
         std::memcpy(out_info, &tmp, copy_sz);
         return true;
     } catch (...) {
@@ -3183,7 +4919,7 @@ bool infer_state_save(infer_ctx* ctx, const char* filepath) {
             return false;
         }
 
-        size_t state_size = llama_state_get_size(ctx->lctx);
+        size_t state_size = llama_state_seq_get_size(ctx->lctx, 0);
         if (state_size == 0 || static_cast<uint64_t>(state_size) > MAX_STATE_FILE_SIZE) {
             ctx->set_error("Invalid state size retrieved from context.");
             return false;
@@ -3198,11 +4934,12 @@ bool infer_state_save(infer_ctx* ctx, const char* filepath) {
         uint32_t vocab_size = vocab ? static_cast<uint32_t>(llama_vocab_n_tokens(vocab)) : 0;
 
         std::vector<uint8_t> kv_buffer(state_size);
-        size_t written = llama_state_get_data(ctx->lctx, kv_buffer.data(), kv_buffer.size());
-        if (written != state_size) {
-            ctx->set_error("Failed to extract context state data.");
+        size_t written = llama_state_seq_get_data(ctx->lctx, kv_buffer.data(), kv_buffer.size(), 0);
+        if (written == 0 || written > kv_buffer.size()) {
+            ctx->set_error("Failed to extract sequence state data.");
             return false;
         }
+        kv_buffer.resize(written);
 
         std::vector<uint8_t> hist_buf;
         uint32_t active_tok_count = static_cast<uint32_t>(ctx->active_kv_tokens.size());
@@ -3351,7 +5088,7 @@ bool infer_state_load(infer_ctx* ctx, const char* filepath) {
         uint64_t current_fp = ctx->model_fingerprint ? ctx->model_fingerprint : compute_model_fingerprint(ctx->model);
 
         if (header.magic != STATE_MAGIC ||
-            header.version != STATE_VERSION ||
+            (header.version != STATE_VERSION && header.version != STATE_VERSION_V3) ||
             header.fingerprint != current_fp ||
             header.n_past > ctx->n_ctx ||
             header.vocab_size != current_vocab ||
@@ -3462,12 +5199,18 @@ bool infer_state_load(infer_ctx* ctx, const char* filepath) {
             }
         }
 
-        size_t loaded = llama_state_set_data(ctx->lctx, kv_buffer.data(), kv_buffer.size());
-        if (loaded != static_cast<size_t>(kv_bytes)) {
+        size_t loaded = 0;
+        if (header.version == STATE_VERSION) {
+            invalidate_kv(ctx);
+            loaded = llama_state_seq_set_data(ctx->lctx, kv_buffer.data(), kv_buffer.size(), 0);
+        } else {
+            loaded = llama_state_set_data(ctx->lctx, kv_buffer.data(), kv_buffer.size());
+        }
+        if (loaded == 0 || loaded != static_cast<size_t>(kv_bytes)) {
             invalidate_kv(ctx);
             if (ctx->sampler) llama_sampler_reset(ctx->sampler);
             ctx->chat_history.clear();
-            ctx->set_error("llama_state_set_data failed to restore context state.");
+            ctx->set_error("Failed to restore context state data.");
             return false;
         }
 
@@ -3486,9 +5229,20 @@ bool infer_state_load(infer_ctx* ctx, const char* filepath) {
         }
 
         ctx->n_past.store(restored_n_past, std::memory_order_relaxed);
-        ctx->n_keep = 0;
+        ctx->kv_shifted = false;
         ctx->chat_history = std::move(restored_history);
         ctx->active_kv_tokens = std::move(restored_kv);
+
+        // Restore n_keep for leading system/developer messages so future shifts preserve them
+        ctx->n_keep = 0;
+        if (!ctx->chat_history.empty() && vocab) {
+            std::vector<struct llama_chat_message> lmsgs;
+            lmsgs.reserve(ctx->chat_history.size());
+            for (const auto& m : ctx->chat_history) {
+                lmsgs.push_back({ m.role.c_str(), m.content.c_str() });
+            }
+            ctx->n_keep = compute_system_keep_tokens(ctx, vocab, lmsgs, llama_vocab_get_add_bos(vocab));
+        }
         return true;
     } catch (const std::exception& e) {
         ctx->set_error(e.what());
@@ -3565,14 +5319,13 @@ bool infer_get_embeddings_ex(infer_ctx* ctx, const char* text, float* out_vec, s
 
         invalidate_kv(ctx);
 
-        const int effective_batch_cap = std::min<int>(DEFAULT_BATCH_CAP, static_cast<int>(llama_n_batch(ctx->lctx)));
-        if (tokens.size() > static_cast<size_t>(effective_batch_cap) &&
-            llama_pooling_type(ctx->lctx) != LLAMA_POOLING_TYPE_NONE) {
+        const int effective_batch_cap = static_cast<int>(llama_n_batch(ctx->lctx));
+        const bool is_pooled = (llama_pooling_type(ctx->lctx) != LLAMA_POOLING_TYPE_NONE);
+        if (tokens.size() > static_cast<size_t>(effective_batch_cap) && is_pooled) {
             ctx->set_error("Input exceeds batch size; pooled embeddings cannot be chunked.");
             return false;
         }
 
-        llama_set_embeddings(ctx->lctx, true);
         struct EmbeddingModeGuard {
             infer_ctx* c;
             ~EmbeddingModeGuard() {
@@ -3581,56 +5334,83 @@ bool infer_get_embeddings_ex(infer_ctx* ctx, const char* text, float* out_vec, s
             }
         } embd_guard{ctx};
 
- 
- 
- if (effective_batch_cap <= 0) {
-            ctx->set_error("Invalid effective batch capacity.");
+        if (effective_batch_cap <= 0 || !ensure_reusable_batch(ctx, effective_batch_cap)) {
+            ctx->set_error("Failed to prepare reusable llama_batch buffers for embeddings.");
             return false;
         }
 
-        struct llama_batch batch = llama_batch_init(effective_batch_cap, 0, 1);
-        struct BatchGuard {
-            struct llama_batch& b;
-            ~BatchGuard() { llama_batch_free(b); }
-        } guard{batch};
+        struct llama_batch& batch = ctx->reusable_batch;
 
-        if (!batch.token || !batch.pos || !batch.n_seq_id || !batch.seq_id || !batch.logits) {
-            ctx->set_error("Failed to allocate llama_batch internal buffers for embeddings.");
-            return false;
-        }
-        for (int k = 0; k < effective_batch_cap; ++k) {
-            if (!batch.seq_id[k]) {
-                ctx->set_error("Failed to allocate llama_batch sequence ID array for embeddings.");
-                return false;
+        if (!is_pooled && tokens.size() > 1) {
+            // For causal non-pooled models (which use n_outputs_max=1 to save 300+ MiB VRAM),
+            // prefill tokens [0..N-2] with embeddings disabled and extract the final token's hidden state.
+            llama_set_embeddings(ctx->lctx, false);
+            const size_t prefix_count = tokens.size() - 1;
+            for (size_t i = 0; i < prefix_count; ) {
+                if (ctx->abort_flag.load(std::memory_order_relaxed)) {
+                    ctx->set_error("Embedding generation aborted.");
+                    return false;
+                }
+                const int chunk = std::min<int>(effective_batch_cap, static_cast<int>(prefix_count - i));
+                batch.n_tokens = chunk;
+                for (int j = 0; j < chunk; ++j) {
+                    const size_t idx   = i + static_cast<size_t>(j);
+                    batch.token[j]     = tokens[idx];
+                    batch.pos[j]       = static_cast<llama_pos>(idx);
+                    batch.n_seq_id[j]  = 1;
+                    batch.seq_id[j][0] = 0;
+                    batch.logits[j]    = false;
+                }
+                if (llama_decode(ctx->lctx, batch) != 0) {
+                    ctx->set_error("Failed to decode prompt prefix for embedding generation.");
+                    return false;
+                }
+                i += static_cast<size_t>(chunk);
             }
-        }
-		
-		
-        for (size_t i = 0; i < tokens.size(); ) {
+
             if (ctx->abort_flag.load(std::memory_order_relaxed)) {
                 ctx->set_error("Embedding generation aborted.");
                 return false;
             }
 
-            batch.n_tokens = 0;
-            int chunk = std::min<int>(effective_batch_cap, static_cast<int>(tokens.size() - i));
-
-            for (int j = 0; j < chunk; ++j) {
-                size_t idx = i + static_cast<size_t>(j);
-                batch.token[j]     = tokens[idx];
-                batch.pos[j]       = static_cast<llama_pos>(idx);
-                batch.n_seq_id[j]  = 1;
-                batch.seq_id[j][0] = 0;
-                batch.logits[j]    = (idx == tokens.size() - 1);
-                batch.n_tokens++;
-            }
-
+            llama_set_embeddings(ctx->lctx, true);
+            batch.n_tokens     = 1;
+            batch.token[0]     = tokens.back();
+            batch.pos[0]       = static_cast<llama_pos>(tokens.size() - 1);
+            batch.n_seq_id[0]  = 1;
+            batch.seq_id[0][0] = 0;
+            batch.logits[0]    = true;
             if (llama_decode(ctx->lctx, batch) != 0) {
-                ctx->set_error("Failed to decode prompt for embedding generation.");
+                ctx->set_error("Failed to decode final token for embedding generation.");
                 return false;
             }
+        } else {
+            llama_set_embeddings(ctx->lctx, true);
+            for (size_t i = 0; i < tokens.size(); ) {
+                if (ctx->abort_flag.load(std::memory_order_relaxed)) {
+                    ctx->set_error("Embedding generation aborted.");
+                    return false;
+                }
 
-            i += static_cast<size_t>(chunk);
+                const int chunk = std::min<int>(effective_batch_cap, static_cast<int>(tokens.size() - i));
+                batch.n_tokens = chunk;
+
+                for (int j = 0; j < chunk; ++j) {
+                    const size_t idx   = i + static_cast<size_t>(j);
+                    batch.token[j]     = tokens[idx];
+                    batch.pos[j]       = static_cast<llama_pos>(idx);
+                    batch.n_seq_id[j]  = 1;
+                    batch.seq_id[j][0] = 0;
+                    batch.logits[j]    = (idx == tokens.size() - 1);
+                }
+
+                if (llama_decode(ctx->lctx, batch) != 0) {
+                    ctx->set_error("Failed to decode prompt for embedding generation.");
+                    return false;
+                }
+
+                i += static_cast<size_t>(chunk);
+            }
         }
 
         const float* embd = llama_get_embeddings_seq(ctx->lctx, 0);
@@ -3696,15 +5476,6 @@ void infer_wait(infer_ctx* ctx) {
                    ctx->shutting_down.load(std::memory_order_acquire);
         });
     } catch (...) {}
-
-    if (ctx->shutting_down.load(std::memory_order_acquire)) return;
-
-    try {
-        std::lock_guard<std::mutex> lock(ctx->worker_mutex);
-        if (!ctx->shutting_down.load(std::memory_order_acquire) && ctx->async_worker.joinable()) {
-            ctx->async_worker.join();
-        }
-    } catch (...) {}
 }
 
 bool infer_generate_chat_v2(
@@ -3769,105 +5540,8 @@ bool infer_generate_chat_async_v2(
     infer_stream_cb_v2 callback,
     void* user_data
 ) {
-    if (!ctx || !msgs || num_msgs == 0 || !callback) return false;
-    if (ctx->shutting_down.load(std::memory_order_acquire)) {
-        ctx->set_error("Context is shutting down.");
-        return false;
-    }
-    if (!validate_chat_messages(ctx, msgs, num_msgs)) return false;
-
-    bool expected = false;
-    if (!ctx->is_generating.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-        ctx->set_error("Inference context is currently busy.");
-        return false;
-    }
-
-    if (ctx->shutting_down.load(std::memory_order_acquire)) {
-        release_gen(ctx);
-        ctx->set_error("Context is shutting down.");
-        return false;
-    }
-
-    if (!ctx->model || !ctx->lctx || !ctx->sampler) {
-        ctx->set_error("Model and context are not initialized.");
-        release_gen(ctx);
-        return false;
-    }
-
-    try {
-        std::vector<OwnedMsg> owned;
-        owned.reserve(num_msgs);
-        for (size_t i = 0; i < num_msgs; ++i) {
-            owned.push_back({ msgs[i].role, msgs[i].content });
-        }
-
-        std::lock_guard<std::mutex> wlock(ctx->worker_mutex);
-
-        if (ctx->async_worker.joinable()) {
-            ctx->async_worker.join();
-        }
-
-        if (ctx->shutting_down.load(std::memory_order_acquire)) {
-            release_gen(ctx);
-            ctx->set_error("Context is shutting down.");
-            return false;
-        }
-
-        ctx->abort_flag.store(false, std::memory_order_release);
-        ctx->clear_error();
-        const bool prev_success = ctx->last_success.load(std::memory_order_acquire);
-        ctx->last_success.store(false, std::memory_order_release);
-
-        try {
-            ctx->async_worker = std::thread([ctx, owned_msgs = std::move(owned), max_tokens, callback, user_data]() noexcept {
-                struct WorkerFlagGuard {
-                    infer_ctx* c;
-                    ~WorkerFlagGuard() noexcept { release_gen(c); }
-                } flag_guard{ctx};
-
-                try {
-                    ctx->active_gen_thread_id.store(std::this_thread::get_id(), std::memory_order_release);
-
-                    if (ctx->shutting_down.load(std::memory_order_acquire)) {
-                        ctx->last_success.store(false, std::memory_order_release);
-                        ctx->set_error("Generation aborted due to context shutdown.");
-                        return;
-                    }
-
-                    std::vector<infer_chat_msg> view(owned_msgs.size());
-                    for (size_t i = 0; i < owned_msgs.size(); ++i) {
-                        view[i].role    = owned_msgs[i].role.c_str();
-                        view[i].content = owned_msgs[i].content.c_str();
-                    }
-
-                    bool res = infer_generate_chat_internal(ctx, view.data(), view.size(), max_tokens, callback, user_data);
-                    ctx->last_success.store(res, std::memory_order_release);
-                } catch (const std::exception& e) {
-                    ctx->last_success.store(false, std::memory_order_release);
-                    try { ctx->set_error(e.what()); } catch (...) {}
-                } catch (...) {
-                    ctx->last_success.store(false, std::memory_order_release);
-                    try { ctx->set_error("Unknown exception during async chat generation."); } catch (...) {}
-                }
-            });
-        } catch (...) {
-            ctx->last_success.store(prev_success, std::memory_order_release);
-            throw;
-        }
-
-        return true;
-    } catch (const std::exception& e) {
-        try { ctx->set_error(e.what()); } catch (...) {}
-        release_gen(ctx);
-        return false;
-    } catch (...) {
-        try { ctx->set_error("Unknown exception launching async thread."); } catch (...) {}
-        release_gen(ctx);
-        return false;
-    }
+    return start_async_chat_impl(ctx, msgs, num_msgs, max_tokens, nullptr, callback, user_data);
 }
-
-
 
 bool infer_generate_chat_async(
     infer_ctx* ctx,
@@ -3877,103 +5551,7 @@ bool infer_generate_chat_async(
     infer_stream_cb callback,
     void* user_data
 ) {
-    if (!ctx || !msgs || num_msgs == 0 || !callback) return false;
-    if (ctx->shutting_down.load(std::memory_order_acquire)) {
-        ctx->set_error("Context is shutting down.");
-        return false;
-    }
-    if (!validate_chat_messages(ctx, msgs, num_msgs)) return false;
-
-    bool expected = false;
-    if (!ctx->is_generating.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-        ctx->set_error("Inference context is currently busy.");
-        return false;
-    }
-
-    if (ctx->shutting_down.load(std::memory_order_acquire)) {
-        release_gen(ctx);
-        ctx->set_error("Context is shutting down.");
-        return false;
-    }
-
-    if (!ctx->model || !ctx->lctx || !ctx->sampler) {
-        ctx->set_error("Model and context are not initialized.");
-        release_gen(ctx);
-        return false;
-    }
-
-    try {
-        std::vector<OwnedMsg> owned;
-        owned.reserve(num_msgs);
-        for (size_t i = 0; i < num_msgs; ++i) {
-            owned.push_back({ msgs[i].role, msgs[i].content });
-        }
-
-        std::lock_guard<std::mutex> wlock(ctx->worker_mutex);
-
-        if (ctx->async_worker.joinable()) {
-            ctx->async_worker.join();
-        }
-
-        if (ctx->shutting_down.load(std::memory_order_acquire)) {
-            release_gen(ctx);
-            ctx->set_error("Context is shutting down.");
-            return false;
-        }
-
-        ctx->abort_flag.store(false, std::memory_order_release);
-        ctx->clear_error();
-        const bool prev_success = ctx->last_success.load(std::memory_order_acquire);
-        ctx->last_success.store(false, std::memory_order_release);
-
-        try {
-            ctx->async_worker = std::thread([ctx, owned_msgs = std::move(owned), max_tokens, callback, user_data]() noexcept {
-                struct WorkerFlagGuard {
-                    infer_ctx* c;
-                    ~WorkerFlagGuard() noexcept { release_gen(c); }
-                } flag_guard{ctx};
-
-                try {
-                    ctx->active_gen_thread_id.store(std::this_thread::get_id(), std::memory_order_release);
-
-                    if (ctx->shutting_down.load(std::memory_order_acquire)) {
-                        ctx->last_success.store(false, std::memory_order_release);
-                        ctx->set_error("Generation aborted due to context shutdown.");
-                        return;
-                    }
-
-                    std::vector<infer_chat_msg> view(owned_msgs.size());
-                    for (size_t i = 0; i < owned_msgs.size(); ++i) {
-                        view[i].role    = owned_msgs[i].role.c_str();
-                        view[i].content = owned_msgs[i].content.c_str();
-                    }
-
-                    V1StreamThunk thunk{callback, user_data};
-                    bool res = infer_generate_chat_internal(ctx, view.data(), view.size(), max_tokens, v1_stream_adapter, &thunk);
-                    ctx->last_success.store(res, std::memory_order_release);
-                } catch (const std::exception& e) {
-                    ctx->last_success.store(false, std::memory_order_release);
-                    try { ctx->set_error(e.what()); } catch (...) {}
-                } catch (...) {
-                    ctx->last_success.store(false, std::memory_order_release);
-                    try { ctx->set_error("Unknown exception during async chat generation."); } catch (...) {}
-                }
-            });
-        } catch (...) {
-            ctx->last_success.store(prev_success, std::memory_order_release);
-            throw;
-        }
-
-        return true;
-    } catch (const std::exception& e) {
-        try { ctx->set_error(e.what()); } catch (...) {}
-        release_gen(ctx);
-        return false;
-    } catch (...) {
-        try { ctx->set_error("Unknown exception launching async thread."); } catch (...) {}
-        release_gen(ctx);
-        return false;
-    }
+    return start_async_chat_impl(ctx, msgs, num_msgs, max_tokens, callback, nullptr, user_data);
 }
 
 
@@ -4008,15 +5586,29 @@ bool infer_generate_chat_turn_v2(
     ctx->last_success.store(false, std::memory_order_release);
     ctx->clear_error();
 
+    // Lazy backup: avoid deep-copying the entire conversation on every turn unless pruning mutates older entries
     struct HistoryGuard {
         std::vector<OwnedMsg>& hist_ref;
-        std::vector<OwnedMsg> backup;
-        bool armed = true;
+        size_t                 orig_size = 0;
+        std::vector<OwnedMsg>  backup;
+        bool                   has_backup = false;
+        bool                   armed      = true;
 
-        explicit HistoryGuard(std::vector<OwnedMsg>& h) : hist_ref(h), backup(h) {}
+        explicit HistoryGuard(std::vector<OwnedMsg>& h) : hist_ref(h), orig_size(h.size()) {}
+
+        void snapshot_before_prune() {
+            if (!has_backup) {
+                backup.assign(hist_ref.begin(), hist_ref.begin() + static_cast<std::ptrdiff_t>(orig_size));
+                has_backup = true;
+            }
+        }
+
         ~HistoryGuard() {
-            if (armed) {
+            if (!armed) return;
+            if (has_backup) {
                 hist_ref = std::move(backup);
+            } else if (hist_ref.size() > orig_size) {
+                hist_ref.resize(orig_size);
             }
         }
     } hist_guard{ ctx->chat_history };
@@ -4068,11 +5660,11 @@ bool infer_generate_chat_turn_v2(
             }
 
             std::string formatted;
-            if (!render_chat_template_with_fallback(ctx, llama_msgs, formatted)) {
+            if (!render_chat_template_with_fallback(ctx, llama_msgs, formatted, true)) {
                 return false;
             }
 
-             bool add_bos = want_bos(vocab, formatted.c_str());
+            bool add_bos = want_bos(vocab, formatted.c_str());
             std::vector<llama_token> prompt_tokens;
             int32_t n_tokens = 0;
             if (!tokenize_checked(vocab, formatted.c_str(), formatted.size(), add_bos, true, &prompt_tokens, &n_tokens) ||
@@ -4082,6 +5674,9 @@ bool infer_generate_chat_turn_v2(
             }
 
             if (static_cast<uint32_t>(n_tokens) <= max_prompt_budget) {
+                if (ctx->n_keep <= 0) {
+                    ctx->n_keep = compute_system_keep_tokens(ctx, vocab, llama_msgs, add_bos);
+                }
 
                 const int prev_past = ctx->n_past.load(std::memory_order_relaxed);
                 std::string generated_response;
@@ -4115,6 +5710,7 @@ bool infer_generate_chat_turn_v2(
             }
 
             if (prune_end > prune_start) {
+                hist_guard.snapshot_before_prune();
                 ctx->chat_history.erase(
                     ctx->chat_history.begin() + static_cast<std::ptrdiff_t>(prune_start),
                     ctx->chat_history.begin() + static_cast<std::ptrdiff_t>(prune_end)
@@ -4148,10 +5744,11 @@ bool infer_generate_chat_turn(
     return infer_generate_chat_turn_v2(ctx, role, content, max_tokens, v1_stream_adapter, &thunk);
 }
 
-bool infer_generate_completion_v2(
+bool infer_generate_completion_ex_v2(
     infer_ctx* ctx,
     const char* raw_prompt,
     int32_t max_tokens,
+    bool reuse_kv_prefix,
     infer_stream_cb_v2 callback,
     void* user_data
 ) {
@@ -4180,7 +5777,9 @@ bool infer_generate_completion_v2(
 
     try {
         ctx->chat_history.clear();
-        ctx->active_kv_tokens.clear();
+        if (!reuse_kv_prefix) {
+            ctx->active_kv_tokens.clear();
+        }
 
         const struct llama_vocab* vocab = llama_model_get_vocab(ctx->model);
         bool add_bos = want_bos(vocab, raw_prompt);
@@ -4191,7 +5790,7 @@ bool infer_generate_completion_v2(
             return false;
         }
 
-        bool res = execute_decode(ctx, prompt_tokens, false, max_tokens, callback, user_data);
+        bool res = execute_decode(ctx, prompt_tokens, reuse_kv_prefix, max_tokens, callback, user_data);
         ctx->last_success.store(res, std::memory_order_release);
         return res;
     } catch (const std::exception& e) {
@@ -4203,6 +5802,16 @@ bool infer_generate_completion_v2(
         ctx->set_error("Unknown exception during prompt completion.");
         return false;
     }
+}
+
+bool infer_generate_completion_v2(
+    infer_ctx* ctx,
+    const char* raw_prompt,
+    int32_t max_tokens,
+    infer_stream_cb_v2 callback,
+    void* user_data
+) {
+    return infer_generate_completion_ex_v2(ctx, raw_prompt, max_tokens, false, callback, user_data);
 }
 
 bool infer_generate_completion(
@@ -4242,7 +5851,11 @@ void infer_free(infer_ctx* ctx) {
     } catch (...) {}
 
     try {
-        std::lock_guard<std::mutex> wlock(ctx->worker_mutex);
+        {
+            std::lock_guard<std::mutex> wlock(ctx->worker_mutex);
+            ctx->worker_stop = true;
+        }
+        ctx->worker_cv.notify_all();
         if (ctx->async_worker.joinable()) {
             ctx->async_worker.join();
         }

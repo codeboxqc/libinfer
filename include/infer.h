@@ -81,7 +81,7 @@ extern "C" {
 #define INFER_STR(x)        INFER_STR_HELPER(x)
 
 #define INFER_VERSION_MAJOR 2
-#define INFER_VERSION_MINOR 3
+#define INFER_VERSION_MINOR 4
 #define INFER_VERSION_PATCH 0
 #define INFER_VERSION_NUM   ((INFER_VERSION_MAJOR << 16) | (INFER_VERSION_MINOR << 8) | (INFER_VERSION_PATCH))
 #define INFER_VERSION_STR   INFER_STR(INFER_VERSION_MAJOR) "." INFER_STR(INFER_VERSION_MINOR) "." INFER_STR(INFER_VERSION_PATCH)
@@ -134,6 +134,48 @@ typedef enum infer_kv_type {
     INFER_KV_TYPE_Q4_0    = 4  /**< 4-bit quantized KV */
 } infer_kv_type;
 
+/** Automatic hardware optimization profiles for `infer_recommend_model_params()` and `infer_model_params.profile`. */
+typedef enum infer_profile {
+    INFER_PROFILE_DEFAULT        = 0, /**< Use explicit parameters / standard auto-scaling */
+    INFER_PROFILE_MAX_SPEED      = 1, /**< Maximize generation TPS (full GPU, FA, large batch) */
+    INFER_PROFILE_BALANCED       = 2, /**< Balance speed, memory footprint, and quality */
+    INFER_PROFILE_MAX_MODEL_SIZE = 3  /**< Prioritize fitting larger models (Q8/Q4 KV, hybrid/MoE offload) */
+} infer_profile;
+
+/** Flash Attention mode for `infer_model_params.flash_attn_mode`. */
+typedef enum infer_flash_attn_mode {
+    INFER_FLASH_ATTN_AUTO     = 0, /**< Auto-enable Flash Attention when supported by model and backend (default) */
+    INFER_FLASH_ATTN_ENABLED  = 1, /**< Force Flash Attention ON */
+    INFER_FLASH_ATTN_DISABLED = 2  /**< Force Flash Attention OFF */
+} infer_flash_attn_mode;
+
+/** Preferred accelerator backend hint for `infer_model_params.backend_pref`. */
+typedef enum infer_backend_pref {
+    INFER_BACKEND_AUTO   = 0, /**< Automatically prioritize CUDA > Metal > Vulkan > OpenCL > CPU */
+    INFER_BACKEND_CUDA   = 1, /**< Prefer CUDA backend */
+    INFER_BACKEND_VULKAN = 2, /**< Prefer Vulkan backend */
+    INFER_BACKEND_METAL  = 3, /**< Prefer Metal backend */
+    INFER_BACKEND_OPENCL = 4, /**< Prefer OpenCL backend */
+    INFER_BACKEND_CPU    = 5  /**< Force CPU-only execution */
+} infer_backend_pref;
+
+/** CPU SIMD instruction set bitmask reported by `infer_get_hardware_info()`. */
+typedef enum infer_cpu_isa_flags {
+    INFER_CPU_ISA_NONE        = 0,
+    INFER_CPU_ISA_SSE42       = (1u << 0),
+    INFER_CPU_ISA_AVX         = (1u << 1),
+    INFER_CPU_ISA_AVX2        = (1u << 2),
+    INFER_CPU_ISA_FMA         = (1u << 3),
+    INFER_CPU_ISA_F16C        = (1u << 4),
+    INFER_CPU_ISA_AVX_VNNI    = (1u << 5),
+    INFER_CPU_ISA_AVX512      = (1u << 6),
+    INFER_CPU_ISA_NEON        = (1u << 7),
+    INFER_CPU_ISA_ARM_DOTPROD = (1u << 8),
+    INFER_CPU_ISA_ARM_I8MM    = (1u << 9),
+    INFER_CPU_ISA_ARM_SVE     = (1u << 10),
+    INFER_CPU_ISA_ARM_SME     = (1u << 11)
+} infer_cpu_isa_flags;
+
 /** Sampler configuration parameters. Initialize via `infer_sampler_default_params()`. */
 typedef struct infer_sampler_params {
     uint32_t struct_size;    /**< Must be set to `sizeof(infer_sampler_params)` */
@@ -159,8 +201,21 @@ typedef struct infer_model_params {
     bool        allow_ctx_reduction; /**< If `true`, allows shrinking an explicit `requested_ctx` on OOM */
     const char* chat_template;       /**< Optional custom Jinja/named chat template override (`NULL` = model default) */
     float       tensor_split[128];   /**< Multi-GPU tensor split proportions (all `0.0f` = default) */
-    int32_t     main_gpu;            /**< Primary GPU index (default: `0`) */
-    int32_t     split_mode;          /**< Multi-GPU split mode (`0` = none, `1` = layer, `2` = row; default: `1`) */
+    int32_t     main_gpu;                  /**< Primary GPU index (default: `0`) */
+    int32_t     split_mode;                /**< Multi-GPU split mode (`0` = none, `1` = layer, `2` = row; default: `1`) */
+    /* ---- v2.4.0 ABI-compatible extensions (versioned by struct_size) ---- */
+    int32_t     flash_attn_mode;           /**< `infer_flash_attn_mode` (`0` = AUTO, `1` = ENABLED, `2` = DISABLED) */
+    uint32_t    n_batch;                   /**< Logical batch size for prefill (`0` = auto, up to 2048) */
+    uint32_t    n_ubatch;                  /**< Physical micro-batch size (`0` = auto, default 512) */
+    int32_t     n_threads;                 /**< Generation threads (`0` = auto P-core / GPU-aware) */
+    int32_t     n_threads_batch;           /**< Prompt batch threads (`0` = auto physical cores) */
+    int32_t     offload_kqv;               /**< KV cache GPU placement (`-1` = auto/GPU, `0` = CPU, `1` = force GPU) */
+    int32_t     profile;                   /**< `infer_profile` hint (`0` = default, `1` = speed, `2` = balanced, `3` = max size) */
+    int32_t     backend_pref;              /**< `infer_backend_pref` (`0` = auto CUDA > Metal > Vulkan > OpenCL > CPU) */
+    bool        strict_gpu;                /**< If `true`, fail with error instead of falling back to CPU when GPU is unavailable */
+    bool        moe_cpu_experts;           /**< If `true`, keep MoE routed expert FFN tensors on CPU RAM to fit huge MoE models */
+    bool        enable_perf;               /**< If `true`, enable llama.cpp internal timing counters (`no_perf = false`) */
+    bool        allow_gpu_layer_reduction; /**< If `true`, step down GPU layers gracefully on VRAM OOM (default: `true`) */
 } infer_model_params;
 
 /** Single chat message entry. */
@@ -179,7 +234,104 @@ typedef struct infer_model_info {
     uint32_t vocab_size;       /**< Number of tokens in vocabulary */
     char     description[256]; /**< NUL-terminated human-readable model description */
     uint32_t n_ctx_active;     /**< Actual allocated context length (`n_ctx`) */
+    /* ---- v2.4.0 ABI-compatible extensions (versioned by struct_size) ---- */
+    int32_t  n_gpu_layers_active; /**< Actual layers offloaded to GPU */
+    uint32_t n_batch_active;      /**< Actual logical batch size (`n_batch`) */
+    uint32_t n_ubatch_active;     /**< Actual micro-batch size (`n_ubatch`) */
+    uint64_t model_size_bytes;    /**< Total model tensor bytes */
+    uint64_t kv_cache_bytes_est;  /**< Estimated allocated KV cache bytes */
+    bool     flash_attn_active;   /**< Whether Flash Attention was enabled/auto-enabled */
+    char     backend_name[32];    /**< Primary active compute backend (e.g., `"CUDA"`, `"Vulkan"`, `"Metal"`, `"CPU"`) */
 } infer_model_info;
+
+/** Hardware topology and backend capability snapshot. Initialize `struct_size` before calling `infer_get_hardware_info()`. */
+typedef struct infer_hw_info {
+    uint32_t struct_size;          /**< Set to `sizeof(infer_hw_info)` before querying */
+    char     cpu_name[128];        /**< CPU model/brand string */
+    uint32_t cpu_isa_flags;        /**< Bitmask of `infer_cpu_isa_flags` */
+    char     cpu_isa_str[128];     /**< Human-readable SIMD instruction summary (e.g. `"AVX2 FMA F16C"`) */
+    uint32_t physical_cores;       /**< Total physical CPU cores */
+    uint32_t perf_cores;           /**< Performance (P) cores on hybrid CPUs (equals `physical_cores` on homogeneous CPUs) */
+    uint32_t logical_threads;      /**< Logical hardware threads (including SMT) */
+    uint64_t ram_total_bytes;      /**< Total physical system RAM in bytes */
+    uint64_t ram_available_bytes;  /**< Currently available physical system RAM in bytes */
+    uint32_t gpu_count;            /**< Number of unique GPU/iGPU devices detected */
+    char     primary_gpu_name[128];/**< Name/description of primary GPU (or `"None"`) */
+    char     primary_backend[32];  /**< Best available backend (`"CUDA"`, `"Metal"`, `"Vulkan"`, `"OpenCL"`, or `"CPU"`) */
+    uint64_t vram_total_bytes;     /**< Total VRAM across selected GPU(s) in bytes */
+    uint64_t vram_free_bytes;      /**< Free VRAM across selected GPU(s) in bytes */
+    bool     has_cuda;             /**< True if CUDA backend & device are available */
+    bool     has_vulkan;           /**< True if Vulkan backend & device are available */
+    bool     has_metal;            /**< True if Metal backend & device are available */
+    bool     has_opencl;           /**< True if OpenCL backend & device are available */
+    bool     supports_mmap;        /**< True if llama.cpp supports mmap on this platform */
+    bool     supports_mlock;       /**< True if llama.cpp supports mlock on this platform */
+    bool     supports_gpu_offload; /**< True if llama.cpp supports GPU layer offloading */
+} infer_hw_info;
+
+/** Pre-load GGUF inspection and hardware fit plan. Initialize `struct_size` before calling `infer_inspect_gguf()`. */
+typedef struct infer_gguf_plan {
+    uint32_t struct_size;                /**< Set to `sizeof(infer_gguf_plan)` before querying */
+    char     architecture[64];           /**< GGUF `general.architecture` (e.g. `"qwen2"`, `"llama"`) */
+    char     quant_name[64];             /**< GGUF quantization label (e.g. `"Q4_K_M"`, `"Q8_0"`) */
+    uint32_t n_layer;                    /**< Transformer block count */
+    uint32_t n_ctx_train;                /**< Native training context length */
+    uint32_t n_embd;                     /**< Embedding dimension */
+    uint32_t n_head;                     /**< Attention query heads */
+    uint32_t n_head_kv;                  /**< Key/value heads (GQA/MQA) */
+    uint32_t vocab_size;                 /**< Vocabulary token count */
+    uint32_t n_expert;                   /**< MoE expert count (`0` for dense models) */
+    uint32_t n_expert_used;              /**< Active MoE experts per token (`0` for dense models) */
+    uint64_t file_size_bytes;            /**< Total GGUF file size on disk (including shards if split) */
+    uint64_t total_weight_bytes;         /**< Exact sum of tensor bytes from GGUF header */
+    uint64_t token_embd_bytes;           /**< Input embedding tensor bytes (resident on CPU) */
+    uint64_t output_weight_bytes;        /**< Output/lm_head tensor bytes (offloaded first on GPU) */
+    uint64_t avg_layer_bytes;            /**< Average bytes per repeating transformer block */
+    uint64_t moe_expert_bytes;           /**< Total MoE routed expert tensor bytes (`0` for dense) */
+    uint64_t est_kv_cache_bytes;         /**< Estimated KV cache bytes for recommended context and KV types */
+    uint64_t est_compute_bytes;          /**< Estimated compute scratchpad + runtime buffer bytes */
+    uint64_t est_vram_required_bytes;    /**< Estimated VRAM required for recommended offload */
+    uint64_t est_ram_required_bytes;     /**< Estimated system RAM required for CPU weights/KV/runtime */
+    int32_t  recommended_gpu_layers;     /**< Safe GPU layers (`0` = CPU, `n_layer + 1` = full GPU) */
+    uint32_t recommended_ctx;            /**< Safe context length */
+    int32_t  recommended_kv_type_k;      /**< Recommended K cache `infer_kv_type` */
+    int32_t  recommended_kv_type_v;      /**< Recommended V cache `infer_kv_type` */
+    bool     recommended_flash_attn;     /**< Whether Flash Attention is recommended */
+    bool     recommended_moe_cpu_experts;/**< Whether offloading MoE experts to CPU is recommended */
+    bool     fits_full_gpu;              /**< True if entire model + KV + compute fits in free VRAM */
+    bool     fits_hybrid;                /**< True if partial GPU offload + CPU RAM fits safely */
+    bool     fits_cpu;                   /**< True if CPU-only execution fits safely in available RAM */
+    bool     can_load;                   /**< True if model can safely load under the requested constraints */
+    char     reason[256];                /**< Human-readable explanation of placement or why it cannot fit */
+} infer_gguf_plan;
+
+/** Real-time inference performance & memory telemetry. Initialize `struct_size` before calling `infer_get_perf_metrics()`. */
+typedef struct infer_perf_metrics {
+    uint32_t struct_size;            /**< Set to `sizeof(infer_perf_metrics)` before querying */
+    double   model_load_ms;          /**< Last model load duration in milliseconds */
+    double   prompt_eval_ms;         /**< Last prompt prefill duration in milliseconds */
+    double   eval_ms;                /**< Last token generation (decode) duration in milliseconds */
+    double   ttft_ms;                /**< Time to first token of last generation in milliseconds */
+    double   total_gen_ms;           /**< Total wall-clock time of last generation in milliseconds */
+    double   prompt_tps;             /**< Prompt processing throughput (tokens/sec) */
+    double   eval_tps;               /**< Token generation throughput (tokens/sec) */
+    uint32_t prompt_tokens;          /**< Newly prefilled prompt tokens in last generation */
+    uint32_t eval_tokens;            /**< Generated tokens in last generation */
+    uint32_t kv_tokens_used;         /**< Active tokens currently in KV cache */
+    uint32_t kv_tokens_capacity;     /**< Allocated KV cache token capacity (`n_ctx`) */
+    uint64_t kv_cache_bytes_est;     /**< Estimated KV cache memory footprint in bytes */
+    uint64_t process_rss_bytes;      /**< Current process resident RAM (RSS / Working Set) in bytes */
+    uint64_t vram_used_bytes;        /**< Current GPU VRAM used in bytes (`total - free`) */
+    uint64_t vram_total_bytes;       /**< Total GPU VRAM in bytes */
+    int32_t  gpu_layers_offloaded;   /**< Layers offloaded to GPU */
+    int32_t  total_layers;           /**< Total transformer layers in active model */
+    uint32_t active_n_batch;         /**< Active `n_batch` */
+    uint32_t active_n_ubatch;        /**< Active `n_ubatch` */
+    int32_t  active_n_threads;       /**< Active decode `n_threads` */
+    int32_t  active_n_threads_batch; /**< Active prefill `n_threads_batch` */
+    bool     flash_attn_active;      /**< Whether Flash Attention is enabled/auto-enabled */
+    char     backend_name[32];       /**< Active primary compute backend name */
+} infer_perf_metrics;
 
 /** @return Packed version integer `((MAJOR << 16) | (MINOR << 8) | PATCH)`. */
 INFER_API uint32_t infer_version(void);
@@ -217,8 +369,111 @@ INFER_API bool infer_last_success(infer_ctx* ctx);
 /** @return Default sampler parameters (`repeat_penalty = 1.0f`, `temperature = 0.7f`). */
 INFER_API infer_sampler_params infer_sampler_default_params(void);
 
-/** @return Default model loading parameters (`n_gpu_layers = -1`, `use_mmap = true`, F16 KV cache). */
-INFER_API infer_model_params infer_model_default_params(void);
+/**
+ * @brief Initializes @p out_params with v2.4.0+ default model loading parameters.
+ *        Versioned by @p struct_size so future ABI extensions never overflow caller stack buffers.
+ * @param out_params  Destination struct pointer.
+ * @param struct_size Size of caller's `infer_model_params` struct (`sizeof(infer_model_params)`).
+ */
+INFER_API void infer_model_default_params_v2(infer_model_params* out_params, uint32_t struct_size);
+
+/**
+ * @brief Queries detected CPU, RAM, GPU, VRAM, and backend capabilities.
+ *        Initializes dynamic backends automatically if not already initialized.
+ * @param out_info Caller MUST set `out_info->struct_size = sizeof(infer_hw_info)`.
+ * @return `true` on success.
+ */
+INFER_NODISCARD INFER_API bool infer_get_hardware_info(infer_hw_info* out_info);
+
+/**
+ * @brief Performs lightweight header-only GGUF inspection (no weight allocation) and computes
+ *        memory requirements, safe GPU layer offloading, and hardware fit diagnostics.
+ * @param path     UTF-8 path to `.gguf` file.
+ * @param params   Optional loading parameters (`NULL` uses default parameters).
+ * @param out_plan Caller MUST set `out_plan->struct_size = sizeof(infer_gguf_plan)`.
+ * @return `true` if GGUF header was parsed and plan populated (`out_plan->can_load` indicates fit).
+ */
+INFER_NODISCARD INFER_API bool infer_inspect_gguf(const char* path, const infer_model_params* params, infer_gguf_plan* out_plan);
+
+/**
+ * @brief Computes optimal hardware-aware `infer_model_params` into @p out_params for @p profile
+ *        and optional @p model_path. Caller MUST set `out_params->struct_size = sizeof(infer_model_params)`.
+ *        Returned parameters may be further customized by the caller before `infer_load_model_ex()`.
+ * @param model_path Optional UTF-8 path to `.gguf` model (`NULL` uses hardware-only defaults).
+ * @param profile    Optimization profile (`INFER_PROFILE_MAX_SPEED`, `BALANCED`, or `MAX_MODEL_SIZE`).
+ * @param out_params Destination struct pointer (`struct_size` must be non-zero).
+ * @return `true` on success.
+ */
+INFER_NODISCARD INFER_API bool infer_recommend_model_params_ex(const char* model_path, infer_profile profile, infer_model_params* out_params);
+
+#ifndef INFER_BUILD_SHARED
+/*
+ * Header-inline convenience wrappers routed through size-versioned pointer exports.
+ * Preserves 100% binary compatibility with precompiled v2.3.0 binaries (whose exported
+ * `infer_model_default_params` symbol writes the exact v2.3.0 struct size) while giving
+ * v2.4.0+ callers full zero-overflow struct initialization.
+ */
+#if defined(__cplusplus) || (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L)
+static inline infer_model_params infer_model_default_params(void) {
+    infer_model_params p;
+    infer_model_default_params_v2(&p, (uint32_t)sizeof(p));
+    return p;
+}
+static inline infer_model_params infer_recommend_model_params(const char* model_path, infer_profile profile) {
+    infer_model_params p;
+    p.struct_size = (uint32_t)sizeof(p);
+    if (!infer_recommend_model_params_ex(model_path, profile, &p)) {
+        infer_model_default_params_v2(&p, (uint32_t)sizeof(p));
+    }
+    return p;
+}
+#elif defined(_MSC_VER)
+static __inline infer_model_params infer_model_default_params(void) {
+    infer_model_params p;
+    infer_model_default_params_v2(&p, (uint32_t)sizeof(p));
+    return p;
+}
+static __inline infer_model_params infer_recommend_model_params(const char* model_path, infer_profile profile) {
+    infer_model_params p;
+    p.struct_size = (uint32_t)sizeof(p);
+    if (!infer_recommend_model_params_ex(model_path, profile, &p)) {
+        infer_model_default_params_v2(&p, (uint32_t)sizeof(p));
+    }
+    return p;
+}
+#elif defined(__GNUC__) || defined(__clang__)
+static __inline__ infer_model_params infer_model_default_params(void) {
+    infer_model_params p;
+    infer_model_default_params_v2(&p, (uint32_t)sizeof(p));
+    return p;
+}
+static __inline__ infer_model_params infer_recommend_model_params(const char* model_path, infer_profile profile) {
+    infer_model_params p;
+    p.struct_size = (uint32_t)sizeof(p);
+    if (!infer_recommend_model_params_ex(model_path, profile, &p)) {
+        infer_model_default_params_v2(&p, (uint32_t)sizeof(p));
+    }
+    return p;
+}
+#endif
+#endif
+
+/**
+ * @brief Retrieves detailed performance and memory metrics from the last load and generation on @p ctx.
+ * @param ctx         Context handle.
+ * @param out_metrics Caller MUST set `out_metrics->struct_size = sizeof(infer_perf_metrics)`.
+ * @return `true` on success.
+ */
+INFER_NODISCARD INFER_API bool infer_get_perf_metrics(infer_ctx* ctx, infer_perf_metrics* out_metrics);
+
+/**
+ * @brief Dynamically updates CPU thread counts on an active loaded context without reloading the model.
+ * @param ctx             Context handle.
+ * @param n_threads       Decode threads (`<= 0` restores auto P-core / GPU-aware setting).
+ * @param n_threads_batch Prompt batch threads (`<= 0` restores auto physical-core setting).
+ * @return `true` on success, `false` if busy or no context loaded.
+ */
+INFER_NODISCARD INFER_API bool infer_set_threads(infer_ctx* ctx, int32_t n_threads, int32_t n_threads_batch);
 
 /**
  * @brief Initializes the backend and allocates a new `infer_ctx`.
@@ -330,6 +585,12 @@ INFER_NODISCARD INFER_API bool infer_generate_completion(infer_ctx* ctx, const c
 
 /** Binary-safe v2 callback variant of `infer_generate_completion()`. */
 INFER_NODISCARD INFER_API bool infer_generate_completion_v2(infer_ctx* ctx, const char* raw_prompt, int32_t max_tokens, infer_stream_cb_v2 callback, void* user_data);
+
+/**
+ * @brief Extended raw completion supporting optional KV prefix reuse across repeated prompts.
+ * @param reuse_kv_prefix If `true`, reuses matching leading token prefix in KV cache instead of clearing it.
+ */
+INFER_NODISCARD INFER_API bool infer_generate_completion_ex_v2(infer_ctx* ctx, const char* raw_prompt, int32_t max_tokens, bool reuse_kv_prefix, infer_stream_cb_v2 callback, void* user_data);
 
 /**
  * @brief Configures stop sequences that halt generation and roll back trailing stop tokens.

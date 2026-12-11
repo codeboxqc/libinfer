@@ -15,7 +15,7 @@
 
 ## Option 1: Quick Start with Prebuilt Release Binaries
 
-Download the latest `libinfer-linux-arm64.zip` from [GitHub Releases](https://github.com/codeboxqc/libinfer/releases):
+Download the latest `libinfer-linux-arm64.zip` from [GitHub Releases](https://github.com/codeboxqc/libinfer/releases). It is built against **Ubuntu 22.04 (`GLIBC 2.35` / `GLIBCXX 3.4.30`)**, so the same archive runs natively on **Ubuntu 22.04 LTS**, **Debian 12 Bookworm**, **Ubuntu 24.04+**, and **Armbian**:
 
 ```bash
 mkdir -p ~/libinfer-arm64 && cd ~/libinfer-arm64
@@ -70,7 +70,8 @@ cd libinfer
 
 cmake -G Ninja -B build \
     -DCMAKE_BUILD_TYPE=Release \
-    -DGGML_NATIVE=ON \
+    -DGGML_NATIVE=OFF \
+    -DGGML_CPU_ALL_VARIANTS=ON \
     -DGGML_VULKAN=ON
 
 cmake --build build --config Release -j"$(nproc)"

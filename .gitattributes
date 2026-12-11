@@ -1,0 +1,24 @@
+# Cross-platform text file normalization (Windows, Linux, macOS)
+* text=auto eol=lf
+
+# Force LF on shell scripts and build files so Linux/macOS never see CRLF
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.cmake text eol=lf
+CMakeLists.txt text eol=lf
+
+# Keep Visual Studio project files with CRLF as expected by MSVC IDE
+*.sln text eol=crlf
+*.vcxproj text eol=crlf
+*.vcxproj.filters text eol=crlf
+*.vcxproj.user text eol=crlf
+
+# Binary files
+*.lib binary
+*.dll binary
+*.so binary
+*.dylib binary
+*.zip binary
+*.gguf binary
+*.bin binary

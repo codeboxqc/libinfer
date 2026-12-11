@@ -27,7 +27,7 @@ jobs:
             use_cuda: true
             use_vulkan: true
             use_clang_cl: false
-            cpu_all_variants: false
+            cpu_all_variants: true
           - os: windows-11-arm
             name: windows-arm64
             arch: arm64
@@ -45,7 +45,7 @@ jobs:
             use_cuda: true
             use_vulkan: true
             use_clang_cl: false
-            cpu_all_variants: false
+            cpu_all_variants: true
           - os: ubuntu-24.04-arm
             name: linux-arm64
             arch: arm64
@@ -63,7 +63,7 @@ jobs:
             use_cuda: false
             use_vulkan: false
             use_clang_cl: false
-            cpu_all_variants: false
+            cpu_all_variants: true
 
     runs-on: ${{ matrix.os }}
 
@@ -162,6 +162,9 @@ jobs:
           if (Get-Command lld-link -ErrorAction SilentlyContinue) {
             $extraFlags += "-DCMAKE_LINKER=lld-link"
           }
+        }
+        if ("${{ matrix.cpu_all_variants }}" -eq "true") {
+          $extraFlags += "-DGGML_CPU_ALL_VARIANTS=ON"
         }
         if ("${{ matrix.use_cuda }}" -eq "true") {
           $extraFlags += @("-DGGML_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=75;80;86;89")
@@ -288,6 +291,7 @@ jobs:
         find build -maxdepth 2 -type f -name "*.lib" -exec cp {} staging/ \;
         find build -maxdepth 2 -type f -name "infer_cli${{ matrix.exe_ext }}" -exec cp {} staging/ \;
         find build -maxdepth 2 -type f -name "infer_orange_pi${{ matrix.exe_ext }}" -exec cp {} staging/ \;
+        find build -maxdepth 2 -type f -name "infer_bench${{ matrix.exe_ext }}" -exec cp {} staging/ \;
         cp include/infer.h staging/ 2>/dev/null || true
 
         # 2. Copy CUDA backend dynamic library and Windows CUDA runtimes into cuda/

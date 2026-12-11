@@ -32,6 +32,10 @@ option(GGML_OPENCL "Enable OpenCL backend" OFF)
 # Build CLI example executables when present
 option(INFER_BUILD_EXAMPLES "Build example CLI executables" ON)
 
+# Build benchmark and regression test targets when present
+option(INFER_BUILD_BENCHMARK "Build libinfer benchmark suite" ON)
+option(INFER_BUILD_TESTS "Build libinfer regression test suite" ON)
+
 # Ensure sibling and parent shared libraries (libggml-base, libllama) resolve cleanly
 # when dynamic backends are packaged in subdirectories (cuda/, vulkan/, opencl/).
 if(UNIX AND NOT APPLE)
@@ -67,6 +71,13 @@ target_include_directories(infer_core
 
 if(TARGET llama AND TARGET ggml)
     target_link_libraries(infer_core PRIVATE llama ggml)
+endif()
+
+if(WIN32)
+    target_link_libraries(infer_core PRIVATE psapi)
+elseif(UNIX)
+    find_package(Threads REQUIRED)
+    target_link_libraries(infer_core PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 endif()
 
 # Enforce strict symbol visibility: hide internal symbols by default
@@ -132,5 +143,44 @@ if(INFER_BUILD_EXAMPLES)
                 INSTALL_RPATH "@loader_path"
             )
         endif()
+    endif()
+endif()
+
+# -----------------------------------------------------------------------------
+# Benchmark & Regression Test targets
+# -----------------------------------------------------------------------------
+if(INFER_BUILD_BENCHMARK AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/infer_bench.c")
+    add_executable(infer_bench examples/infer_bench.c)
+    target_link_libraries(infer_bench PRIVATE infer_core)
+    target_include_directories(infer_bench PRIVATE include)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(infer_bench PRIVATE m)
+        set_target_properties(infer_bench PROPERTIES
+            BUILD_RPATH "$ORIGIN"
+            INSTALL_RPATH "$ORIGIN"
+        )
+    elseif(APPLE)
+        set_target_properties(infer_bench PROPERTIES
+            BUILD_RPATH "@loader_path"
+            INSTALL_RPATH "@loader_path"
+        )
+    endif()
+endif()
+
+if(INFER_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_infer.c")
+    add_executable(infer_tests tests/test_infer.c)
+    target_link_libraries(infer_tests PRIVATE infer_core)
+    target_include_directories(infer_tests PRIVATE include)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(infer_tests PRIVATE m)
+        set_target_properties(infer_tests PROPERTIES
+            BUILD_RPATH "$ORIGIN"
+            INSTALL_RPATH "$ORIGIN"
+        )
+    elseif(APPLE)
+        set_target_properties(infer_tests PROPERTIES
+            BUILD_RPATH "@loader_path"
+            INSTALL_RPATH "@loader_path"
+        )
     endif()
 endif()

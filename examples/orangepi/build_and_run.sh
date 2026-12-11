@@ -38,15 +38,18 @@ fi
 
 cmake -S "$ROOT_DIR" -B "$BUILD_DIR" \
     -DCMAKE_BUILD_TYPE=Release \
-    -DGGML_NATIVE=ON \
+    -DGGML_NATIVE=OFF \
+    -DGGML_CPU_ALL_VARIANTS=ON \
     ${EXTRA_CMAKE[@]+"${EXTRA_CMAKE[@]}"}
 
 cmake --build "$BUILD_DIR" --config Release -j"$(nproc)"
 
 # Place Vulkan plugin in vulkan/ subdirectory next to the binary so libinfer auto-discovers it
-if [ -f "$BUILD_DIR/third_party/llama.cpp/bin/libggml-vulkan.so" ]; then
-    mkdir -p "$BUILD_DIR/vulkan"
-    cp -a "$BUILD_DIR/third_party/llama.cpp/bin"/libggml-vulkan*.so* "$BUILD_DIR/vulkan/" 2>/dev/null || true
-fi
+for vdir in "$BUILD_DIR/bin" "$BUILD_DIR/third_party/llama.cpp/bin"; do
+    if [ -f "$vdir/libggml-vulkan.so" ]; then
+        mkdir -p "$BUILD_DIR/vulkan"
+        cp -a "$vdir"/libggml-vulkan*.so* "$BUILD_DIR/vulkan/" 2>/dev/null || true
+    fi
+done
 
 exec "$BUILD_DIR/infer_orange_pi" "$MODEL_PATH" "$@"

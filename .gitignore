@@ -1,0 +1,33 @@
+# Build directories
+/build/
+/build-*/
+/build_*/
+/staging/
+/out/
+
+# Cloned third-party dependency (fetched via CMake / CI / submodule)
+/third_party/llama.cpp/
+
+# Local model weights and saved state snapshots
+*.gguf
+*.bin
+
+# Compiled artifacts (outside tracked example folders)
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.exe
+*.so
+*.so.*
+*.dylib
+*.dll
+*.a
+
+# Editor / OS clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+compile_commands.json
