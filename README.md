@@ -380,3 +380,4 @@ int main() {
 ## Projects Made with `libinfer`
 
 * **[Home Translator](https://github.com/codeboxqc/Home-Translator)** — Open-source, free, 100% offline (no internet) local AI text translator powered by `libinfer`.
+* **[SyntheticAI (SDL3 AI MIDI Studio)](https://github.com/codeboxqc/SyntheticAI)** — Cross-platform AI MIDI composer, autonomous live jam engine, virtual piano, and multi-engine synth studio powered by `libinfer`.
